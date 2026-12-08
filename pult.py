@@ -101,8 +101,42 @@ class PultError(Exception):
 
 # ---------- настройки и связь ----------
 
+def antigravity_terminal():
+    """A command started by the Antigravity agent: its terminal carries ANTIGRAVITY_CONVERSATION_ID.
+    Claude and Codex commands carry their own ids and keep their own keys."""
+    return bool(os.environ.get("ANTIGRAVITY_CONVERSATION_ID")) and not (
+        os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CODEX_THREAD_ID"))
+
+
+def detected_client():
+    """Non-Claude/Codex CLI detected from the env its shell tool really sets; returns (name, raw_session_id) or (None, '').
+    Checked in the installed clients 01.12.2026: Qwen Code exports QWEN_CODE_SESSION_ID, Factory Droid —
+    FACTORY_SESSION_ID. Kimi Code exports no session marker (KIMI_CODE_SESSION_LOCK is a user switch, KIMI_SESSION_ID
+    only a skill placeholder), so Kimi gets its key only through PULT_CONFIG: peer.py sets it, guard.py --provider kimi
+    refuses a pult.py call without it."""
+    if os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CODEX_THREAD_ID"):
+        return None, ""
+    if os.environ.get("ANTIGRAVITY_CONVERSATION_ID"):
+        return "antigravity", os.environ["ANTIGRAVITY_CONVERSATION_ID"]
+    if os.environ.get("QWEN_CODE_SESSION_ID"):
+        return "qwen", os.environ["QWEN_CODE_SESSION_ID"]
+    if os.environ.get("FACTORY_SESSION_ID"):
+        return "droid", os.environ["FACTORY_SESSION_ID"]
+    return None, ""
+
+
+def config_path():
+    """Explicit PULT_CONFIG wins. Non-Claude/Codex clients get only their own config-<client>.json:
+    without the file the command fails closed instead of falling back to the owner's config.json."""
+    if os.environ.get("PULT_CONFIG"):
+        return os.environ["PULT_CONFIG"]
+    client, _ = detected_client()
+    name = f"config-{client}.json" if client else "config.json"
+    return os.path.join(LOCAL, name)
+
+
 def load_config():
-    path = os.environ.get("PULT_CONFIG") or os.path.join(LOCAL, "config.json")
+    path = config_path()
     cfg = {}
     if os.path.exists(path):
         with open(path, encoding="utf-8") as f:
@@ -126,6 +160,16 @@ def load_config():
         if not session and os.environ.get("CODEX_THREAD_ID"):
             # id чата Codex — UUIDv7: начало — время, у чатов одной минуты оно общее; берём конец
             session = "codex-" + os.environ["CODEX_THREAD_ID"].replace("-", "")[-8:]
+        if not session and os.environ.get("ANTIGRAVITY_CONVERSATION_ID"):
+            # same label as the agy hooks give the conversation (agy_hooks.session_label)
+            conv = "".join(ch for ch in os.environ["ANTIGRAVITY_CONVERSATION_ID"] if ch.isalnum())
+            session = "agy-" + conv[-8:]
+        if not session:
+            client, raw_sid = detected_client()
+            if client and client != "antigravity" and raw_sid:
+                alnum = "".join(ch for ch in raw_sid if ch.isalnum())
+                if alnum:
+                    session = f"{client}-{alnum[-8:]}"
     cfg["session"] = session if SESSION_RE.match(session) else ""
     cfg["seen_dir"] = os.environ.get("PULT_SEEN_DIR") or os.path.join(LOCAL, "seen")
     return cfg
@@ -656,14 +700,28 @@ def attach_file(cfg, key, path, name=None):
     with open(path, "rb") as f:
         data = f.read()
     name = name or os.path.basename(path)
+    f = upload_attachment(cfg, key, data, name)['file']
+    return f"{key}: вложение #{f['id']} {f['name']} ({human_size(f['size'])})"
+
+
+def upload_attachment(cfg, key, data, name):
     if "_limit" not in cfg:
         cfg["_limit"] = request(cfg, "GET", "/api/state").get("limits", {}).get("file")
     if cfg["_limit"] and len(data) > cfg["_limit"]:
         raise ValueError(f"{name}: {human_size(len(data))} — больше предела {human_size(cfg['_limit'])}")
     body, _ = request_raw(cfg, "POST", f"/api/task/{q(key)}/files", data,
                           {"X-File-Name": q(name), "Content-Type": "application/octet-stream"}, timeout=300)
-    f = json.loads(body.decode("utf-8"))["file"]
-    return f"{key}: вложение #{f['id']} {f['name']} ({human_size(f['size'])})"
+    return json.loads(body.decode("utf-8"))
+
+
+def cmd_continuation(cfg, args):
+    import pult_handoff as handoff
+    with open(args.file, 'rb') as stream:
+        raw = stream.read(handoff.MAX_PACKAGE + 1)
+    handoff.read_package(raw)
+    result = upload_attachment(cfg, norm_key(args.key), raw, 'continuation.json')
+    print(json.dumps({'file_id': result['file']['id'], 'sha256': handoff.sha256(raw),
+                      'task_version': result['task']['version']}, ensure_ascii=False, indent=2))
 
 
 def cmd_attach(cfg, args):
@@ -1150,8 +1208,8 @@ def cmd_connect(args):
         me = request({"url": url, "token": token}, "GET", "/api/me")["me"]
     except PultError as e:
         raise SystemExit(f"Пульт не принял ключ: {e}") from None
-    cfg_path = os.environ.get("PULT_CONFIG") or os.path.join(LOCAL, "config.json")
-    folder = os.path.dirname(os.path.abspath(cfg_path))
+    cfg_path = config_path()
+    folder =os.path.dirname(os.path.abspath(cfg_path))
     os.makedirs(folder, exist_ok=True)
     if args.token_file and os.path.dirname(os.path.abspath(args.token_file)) == folder:
         token_name = os.path.basename(args.token_file)
@@ -1179,6 +1237,35 @@ def load_url_only():
         if url:
             return url
     raise SystemExit("нужен --url или url в .local/config.json")
+
+
+def cmd_control(cfg, args):
+    import pult_control_client as control
+    operation = {'action': args.cmd}
+    if args.cmd in ('delegate', 'handoff', 'leader'):
+        if args.file:
+            with open(args.file, encoding='utf-8-sig') as stream:
+                body = json.load(stream)
+            if not isinstance(body, dict) or 'action' in body and body['action'] != args.cmd:
+                raise ValueError('Файл должен содержать объект выбранной операции.')
+            operation = dict(body, action=args.cmd)
+        elif args.accept:
+            ident, digest = args.accept
+            operation = ({'action': 'accept_leader', 'leader_id': int(ident), 'sha256': digest}
+                         if args.cmd == 'leader' else
+                         {'action': 'accept', 'handoff_id': int(ident), 'sha256': digest})
+        elif getattr(args, 'cancel', None):
+            operation = {'action': 'cancel', 'handoff_id': args.cancel}
+        else:
+            raise ValueError('Передайте JSON-файл, --accept ID SHA256 или --cancel ID.')
+    if args.cmd == 'status' and args.handoff is not None:
+        operation['handoff_id'] = args.handoff
+    if args.cmd == 'status' and args.leader is not None:
+        operation['leader_id'] = args.leader
+    session = cfg.get('session') or 'pult-control'
+    result = control.execute(lambda method, path, body=None: control.request(cfg, method, path, body, session=session),
+                             operation)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
 def build_parser():
@@ -1290,6 +1377,24 @@ def build_parser():
     kg.add_argument("--use", action="store_true", help="записать ключ в .local/config.json")
     kg.add_argument("--url")
     kg.add_argument("--seed", help="seed.json — взять из него участников для сервера")
+    sub.add_parser('participants', help='участники оркестра по доступным проектам')
+    sub.add_parser('limits', help='доступная глобальная сводка лимитов')
+    status = sub.add_parser('status', help='сессии и операции передачи').add_mutually_exclusive_group()
+    status.add_argument('--handoff', type=int)
+    status.add_argument('--leader', type=int)
+    delegate = sub.add_parser('delegate', help='передать подзадачу из JSON')
+    delegate.add_argument('file')
+    continuation = sub.add_parser('continuation', help='проверить и приложить пакет продолжения')
+    continuation.add_argument('key')
+    continuation.add_argument('file')
+    transfer = sub.add_parser('handoff', help='передать карточку, подтвердить роль или отменить передачу')
+    action = transfer.add_mutually_exclusive_group(required=True)
+    action.add_argument('file', nargs='?')
+    action.add_argument('--accept', nargs=2, metavar=('ID', 'SHA256'))
+    action.add_argument('--cancel', type=int, metavar='ID')
+    leader = sub.add_parser('leader', help='передать роль временного ведущего').add_mutually_exclusive_group(required=True)
+    leader.add_argument('file', nargs='?')
+    leader.add_argument('--accept', nargs=2, metavar=('ID', 'SHA256'))
     return p
 
 
@@ -1298,7 +1403,8 @@ COMMANDS = {"brief": cmd_brief, "ls": cmd_ls, "find": cmd_find, "show": cmd_show
             "set": cmd_set, "done": cmd_done, "note": cmd_note, "step": cmd_step, "import": cmd_import,
             "people": cmd_people, "person": cmd_person, "grant": cmd_grant, "invite": cmd_invite, "key": cmd_key,
             "revoke": cmd_revoke, "digest": cmd_digest, "attach": cmd_attach, "fetch": cmd_fetch,
-            "detach": cmd_detach}
+            "detach": cmd_detach, "continuation": cmd_continuation,
+            **dict.fromkeys(('participants', 'limits', 'status', 'delegate', 'handoff', 'leader'), cmd_control)}
 
 
 def main(argv=None):

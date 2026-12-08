@@ -111,6 +111,44 @@ try:
         page.wait_for_url(base + "/#all")
         page.wait_for_selector(".trow")
 
+        # Просрочка не должна превращать план и ожидания в текущую работу.
+        # Эти задачи создаются только в временной копии базы.
+        queue_tasks = {status: call("POST", "/api/task", {
+            "project": "lab", "title": "Проверка групп: " + status, "status": status,
+            "due": "2000-01-01", "holder": "artem", "next": "Следующий шаг",
+            "wait": "ответ проверяющего" if status == "wait" else ""
+        })["task"] for status in ("doing", "next", "inbox", "wait")}
+        page.reload()
+        page.wait_for_selector(".queue-summary")
+        for status, t in queue_tasks.items():
+            row = page.locator(f'.group[data-group="{status}"] .trow[data-task="{t["key"]}"]')
+            check(row.count() == 1 and row.locator(".chipdate.late").count() == 1,
+                  f"просроченная {status} остаётся в своей группе с отметкой срока")
+        check("ждём: ответ проверяющего" in page.locator(
+            f'.trow[data-task="{queue_tasks["wait"]["key"]}"]').inner_text(),
+              "просроченное ожидание показывает, чего ждём")
+        state_queue = call("GET", "/api/state")
+        counts = {s: sum(t["status"] == s for t in state_queue["tasks"])
+                  for s in ("doing", "next", "inbox", "wait")}
+        check(page.locator(".queue-summary b").all_text_contents() == [
+            str(counts["doing"]), str(counts["next"] + counts["inbox"]), str(counts["wait"])],
+              "сводка отдельно считает работу, план и ожидания, включая просрочку")
+        for selection, statuses in (("doing", {"doing"}), ("plan", {"next", "inbox"}), ("wait", {"wait"})):
+            page.click(f'[data-nav="q:{selection}"]')
+            page.wait_for_url(base + "/#q=" + selection)
+            expected = {t["key"] for t in state_queue["tasks"] if t["status"] in statuses}
+            shown = set(page.locator(".trow").evaluate_all("rows => rows.map(r => r.dataset.task)"))
+            check(shown == expected, f"подборка {selection}: только свои статусы ({len(shown)})")
+        page.goto(base + "/#overview")
+        page.wait_for_selector(".summary")
+        check(page.locator('.summary [data-nav="q:doing"] b').inner_text() == str(counts["doing"]) and
+              page.locator('.summary [data-nav="q:plan"] b').inner_text() == str(counts["next"] + counts["inbox"]) and
+              page.locator('.summary [data-nav="q:wait"] b').inner_text() == str(counts["wait"]),
+              "обзор не вычитает просроченные карточки из фактических статусов")
+        page.goto(base + "/#a=1c")
+        page.wait_for_selector(".queue-summary")
+        page.screenshot(path=os.path.join(out, "00_queue_groups.png"))
+
         # ---------- доска ----------
         page.click('[data-nav="board"]')
         page.wait_for_selector(".bcol")
@@ -392,6 +430,11 @@ try:
         watch(pp, "phone")
         pp.goto(base + "/login#k=" + KEY)
         pp.wait_for_url(base + "/#all")
+        pp.goto(base + "/#a=1c")
+        pp.wait_for_selector(".queue-summary")
+        check(pp.evaluate("document.documentElement.scrollWidth") <= 400,
+              "телефон: раздельные группы и сводка помещаются по ширине")
+        pp.screenshot(path=os.path.join(out, "00_queue_groups_phone.png"))
         pp.goto(base + "/#board")
         pp.wait_for_selector(".bcol")
         w = pp.evaluate("document.documentElement.scrollWidth")

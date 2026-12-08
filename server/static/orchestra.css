@@ -1,0 +1,38 @@
+.orchestra-view{margin-top:18px;border-top:1px solid var(--line);padding-top:16px;min-width:0}
+.orch-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.orch-head h3{margin:0}
+.orch-agents{display:grid;gap:10px;margin:14px 0}
+.orch-agent{padding:12px;border:1px solid var(--line);border-radius:8px;min-width:0}
+.orch-agent summary{cursor:pointer;overflow-wrap:anywhere}
+.orch-agent .orch-meta{display:block;color:var(--muted);font-size:12px;margin-top:4px}
+.orch-terminal{background:var(--sunken);color:var(--ink);padding:12px;max-height:380px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.5 var(--font-mono);border-radius:6px}
+.orch-question{padding:12px;border-left:3px solid var(--accent,var(--ink));background:var(--sunken);border-radius:4px;white-space:pre-wrap;overflow-wrap:anywhere}
+.orch-control{display:grid;gap:8px;margin-top:12px}
+.orch-control .actions{flex-wrap:wrap}
+.orch-events{display:grid;gap:10px;list-style:none;padding:0;margin:12px 0}
+.orch-events li{border-top:1px solid var(--line);padding-top:8px;min-width:0}
+.orch-events pre{white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.5 var(--font-mono);max-height:300px;overflow:auto}
+.orch-error{color:var(--danger,var(--ink));white-space:pre-wrap}
+.orch-keybar{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+.orch-pending{font-size:12px;color:var(--muted);padding:0;list-style:none}
+.orch-usage{margin:16px 0;min-width:0}
+.orch-usage-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.orch-usage h4,.orch-provider h5{margin:0;font-size:16px}
+.orch-usage-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:10px}
+.orch-provider{border:1px solid var(--line);border-radius:8px;padding:12px;min-width:0;overflow-wrap:anywhere}
+.orch-provider p{margin:6px 0}
+.orch-provider .orch-meta,.orch-basis{color:var(--muted);font-size:12px}
+.orch-provider .orch-meta{display:block}
+.orch-window{border-top:1px solid var(--line);padding-top:10px;margin-top:10px}
+.orch-window dl{display:grid;grid-template-columns:1fr 1fr;gap:4px 8px;margin:8px 0}
+.orch-window dd{margin:0;text-align:right}
+.orch-window dt,.orch-window dd{min-width:0}
+.orch-window .orch-basis{display:block}
+.orch-usage-error{color:var(--danger,var(--ink))}
+.orch-last-known{font-weight:600}
+.orch-provider details{font-size:12px}
+.orch-credits,.orch-session{border-top:1px solid var(--line);padding-top:8px;margin-top:8px}
+@media(max-width:760px){.orch-terminal{max-height:300px}.orch-agent{padding:10px}}
+.owner-card-rights form,.owner-lead-form{display:grid;gap:.55rem;margin:.75rem 0;max-width:100%;min-width:0}
+.owner-rights-form fieldset{display:grid;gap:.4rem;min-width:0}
+.owner-rights-form .btn,.owner-lead-form .btn{justify-self:start;max-width:100%;white-space:normal}

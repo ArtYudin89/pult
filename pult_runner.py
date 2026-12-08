@@ -127,10 +127,9 @@ def config_path(name):
 
 
 def find_codex():
-    """codex.exe из расширения VS Code (самое новое) или codex из PATH."""
-    found = sorted(glob.glob(os.path.join(os.path.expanduser("~"), ".vscode", "extensions", "openai.chatgpt-*",
-                                          "bin", "windows-x86_64", "codex.exe")))
-    return found[-1] if found else "codex"
+    from pult_participants import codex_executable
+
+    return codex_executable() or "codex"
 
 
 def load_cfg(path=None):

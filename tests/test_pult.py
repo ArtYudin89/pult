@@ -727,6 +727,70 @@ class Concurrency(Base):
             os.environ["PULT_SESSION"] = ""
             self.assertEqual(cli.load_config()["session"], "", "пустая PULT_SESSION выключает метку")
 
+    def test_c5c_antigravity_own_key_and_label(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        for name, token in (("config.json", "owner-key"), ("config-antigravity.json", "agy-key")):
+            with open(os.path.join(tmp, name + ".token"), "w", encoding="utf-8") as f:
+                f.write(token)
+            with open(os.path.join(tmp, name), "w", encoding="utf-8") as f:
+                json.dump({"url": "http://x", "token_file": name + ".token"}, f)
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith("PULT_") and k not in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID")}
+        env["ANTIGRAVITY_CONVERSATION_ID"] = "de69b556-8e01-4a68-90cd-2a6f691df135"
+        with unittest.mock.patch.dict(os.environ, env, clear=True), \
+                unittest.mock.patch.object(cli, "LOCAL", tmp):
+            cfg = cli.load_config()
+            self.assertEqual(cfg["token"], "agy-key", "терминал Antigravity — свой ключ")
+            self.assertEqual(cfg["session"], "agy-691df135", "метка как у хуков agy")
+            os.environ["PULT_CONFIG"] = os.path.join(tmp, "config.json")
+            self.assertEqual(cli.load_config()["token"], "owner-key", "явный PULT_CONFIG главнее")
+            del os.environ["PULT_CONFIG"]
+            os.environ["CLAUDE_CODE_SESSION_ID"] = "4e237d31-aaaa"
+            cfg = cli.load_config()
+            self.assertEqual((cfg["token"], cfg["session"]), ("owner-key", "4e237d31"),
+                             "команда Claude остаётся с ключом Claude")
+            del os.environ["CLAUDE_CODE_SESSION_ID"]
+            os.remove(os.path.join(tmp, "config-antigravity.json"))
+            with self.assertRaises(cli.PultError, msg="без своего ключа — отказ, не ключ владельца"):
+                cli.load_config()
+
+    def test_c5d_kimi_qwen_droid_own_key_fail_closed(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with open(os.path.join(tmp, "owner.token"), "w", encoding="utf-8") as f:
+            f.write("owner-key")
+        with open(os.path.join(tmp, "config.json"), "w", encoding="utf-8") as f:
+            json.dump({"url": "http://x", "token_file": "owner.token"}, f)
+        base_env = {
+            k: v for k, v in os.environ.items()
+            if not k.startswith(("PULT_", "CLAUDE_", "CODEX_", "ANTIGRAVITY_", "KIMI_", "QWEN_", "FACTORY_", "DROID_"))
+        }
+        # The env names the installed clients really export to their shell tool (checked 01.12.2026).
+        cases = [
+            ("qwen", "QWEN_CODE_SESSION_ID", "90370605-c568-4cca-abc1-25a22f688441", "qwen-2f688441"),
+            ("droid", "FACTORY_SESSION_ID", "54d33ae1-e1fc-4529-beda-4791a12bd409", "droid-a12bd409"),
+        ]
+        # Kimi exports no session marker; neither its lock switch nor the skill placeholder may pick a key.
+        for var in ("KIMI_CODE_SESSION_LOCK", "KIMI_SESSION_ID", "QWEN_SESSION_ID", "DROID_SESSION_ID"):
+            with unittest.mock.patch.dict(os.environ, dict(base_env, **{var: "0"}), clear=True):
+                self.assertEqual(cli.detected_client(), (None, ""), var)
+        for client, var, sid, expected_label in cases:
+            env = dict(base_env, **{var: sid})
+            with unittest.mock.patch.dict(os.environ, env, clear=True), \
+                    unittest.mock.patch.object(cli, "LOCAL", tmp):
+                with self.assertRaises(cli.PultError, msg=f"{client}: без своего config-{client}.json должен быть отказ"):
+                    cli.load_config()
+                tok_file = os.path.join(tmp, f"{client}.token")
+                cfg_file = os.path.join(tmp, f"config-{client}.json")
+                with open(tok_file, "w", encoding="utf-8") as f:
+                    f.write(f"{client}-key")
+                with open(cfg_file, "w", encoding="utf-8") as f:
+                    json.dump({"url": "http://x", "token_file": f"{client}.token"}, f)
+                cfg = cli.load_config()
+                self.assertEqual(cfg["token"], f"{client}-key")
+                self.assertEqual(cfg["session"], expected_label)
+
     def test_c6_apply_from_two_sessions(self):
         key = self.keys[0]
         self.run_cli("brief", PULT_SESSION="pack-a")

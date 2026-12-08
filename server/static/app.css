@@ -151,6 +151,9 @@ mark{background:var(--hl);color:inherit;border-radius:3px;padding:0 1px}
 .group{display:grid;gap:2px}
 .gtitle{display:flex;align-items:center;gap:8px;padding:4px 10px 6px;font-size:12px;font-weight:600;color:var(--muted)}
 .gtitle .n{margin-left:2px}
+.queue-summary{display:flex;flex-wrap:wrap;gap:8px 24px;padding:10px;border-block:1px solid var(--line);color:var(--muted);font-size:13px}
+.queue-summary span{display:inline-flex;gap:8px;align-items:center}
+.queue-summary b{color:var(--ink);font-variant-numeric:tabular-nums}
 .trow{display:grid;grid-template-columns:58px minmax(0,1fr) auto 22px;gap:12px;align-items:center;width:100%;padding:9px 10px;border:0;border-radius:8px;background:none;text-align:left;cursor:pointer}
 .trow:hover{background:var(--sunken)}
 .trow.on{background:var(--sunken);box-shadow:0 0 0 1px var(--line)}
@@ -405,6 +408,7 @@ details.f[open] summary{margin-bottom:6px}
 @media (max-width:760px){
   :root{--appbar-h:0px}
   .appbar{position:static}
+  .team{min-width:0;max-width:100%;overflow-x:auto}
   .search{order:3;flex-basis:100%;max-width:none}
   .search kbd{display:none}
   .split{grid-template-columns:minmax(0,1fr)}
@@ -444,3 +448,31 @@ details.f[open] summary{margin-bottom:6px}
   .thumbs{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
 @media (prefers-reduced-motion: reduce){*{scroll-behavior:auto!important}}
+
+/* Registry component states remain readable without seven separate paragraphs. */
+.usage-page .hint{color:var(--muted)}.split.usage-layout{align-content:start}
+.usage-head{max-width:70ch}.usage-actions{display:flex;align-items:center;gap:12px 18px;flex-wrap:wrap;margin-bottom:28px}.usage-actions button{min-height:44px}.usage-actions p{margin:0;max-width:65ch}.usage-source{margin:32px 0;min-width:0}.usage-source>h2,.usage-heartbeats>h2{font-size:18px;margin:0 0 8px;overflow-wrap:anywhere}.usage-source-state{font-weight:600;margin:8px 0}.usage-source>.hint{max-width:75ch}.usage-page .orch-provider{border-radius:12px;padding:16px}.usage-page .orch-provider h3{font-size:17px;margin:0}.usage-page .orch-usage-grid{gap:16px}.usage-page .orch-usage-error{color:var(--late)}.usage-page .orch-window dd{font-variant-numeric:tabular-nums}.usage-heartbeats{border-top:1px solid var(--line);padding-top:24px;margin-top:36px}.usage-heartbeats ul{list-style:none;padding:0}.usage-heartbeats li{margin:16px 0;overflow-wrap:anywhere}.usage-source [data-section]{overflow-wrap:anywhere}.usage-page .orch-age{color:var(--muted)}
+.control-card dl{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.4fr);gap:6px 12px;margin:12px 0}
+.control-card dt,.control-card dd{margin:0;min-width:0;overflow-wrap:anywhere}
+.control-limits,.control-native{margin:22px 0;padding:14px 0;border-block:1px solid var(--line)}
+.control-limits h2,.control-native h2{font-size:16px;margin:0 0 8px}
+.control-section-head{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:6px 16px}
+.control-section-head a{display:inline-flex;min-height:44px;align-items:center}
+.control-limits ul,.control-native ul,.control-agents{list-style:none;padding:0;margin:0}
+.control-limits ul{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:10px 18px}
+.control-limits li,.control-agents li{min-width:0;display:grid;gap:3px;overflow-wrap:anywhere}
+.control-limits li span,.control-agents li span{font-size:13px}
+.control-limits li small{color:var(--muted)}
+.control-native li{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 16px;padding:8px 0}
+.control-native li+li,.control-agents li+li{border-top:1px solid var(--line)}
+.control-native li>div{min-width:0;overflow-wrap:anywhere}
+.control-native li p{margin:3px 0}
+.control-native li .btn{min-height:44px}
+.control-agents{margin-top:10px}
+.control-agents li{padding:7px 0}
+.control-handoffs ul{padding:0;list-style:none}
+.control-handoffs li{display:grid;gap:4px;padding:8px 0;overflow-wrap:anywhere}
+.control-handoffs li+li{border-top:1px solid var(--line)}
+
+/* Управление: существующие цвета и формы Пульта, одна колонка на телефоне. */
+.control-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,330px),1fr));gap:16px}.control-group{margin:28px 0}.control-group>h2{font-size:18px}.control-card{border:1px solid var(--line);border-radius:12px;padding:18px;min-width:0;overflow-wrap:anywhere}.control-card h2{font-size:17px;margin:12px 0}.control-top{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.control-card p{margin:8px 0}.control-form{display:grid;gap:12px;margin-top:16px}.control-form .f,.control-form select,.control-form textarea{width:100%;min-width:0}.control-form button{min-height:44px;justify-self:start}.control-health{font-size:13px}.control-health.online{color:var(--green,#25734b)}.control-health.offline,.control-error{color:var(--red,#b34242)}.control-question{border-left:3px solid currentColor;padding-left:12px;font-weight:600}

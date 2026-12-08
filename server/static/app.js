@@ -7,7 +7,7 @@
   const CLOSED = new Set(["done", "dropped"]);
   const STATUS = {inbox: "Входящие", next: "Следующие", doing: "В работе", wait: "Ждёт", done: "Готово", dropped: "Снято"};
   const STATUS_ORDER = ["inbox", "next", "doing", "wait", "done", "dropped"];
-  const OPEN_GROUPS = [["late", "Просрочено"], ["doing", "В работе"], ["wait", "Ждёт"], ["next", "Следующие"], ["inbox", "Входящие"]];
+  const OPEN_GROUPS = [["doing", "В работе"], ["next", "План · следующие"], ["inbox", "План · входящие"], ["wait", "Ожидания"]];
   const BOARD_COLS = [["inbox", "Входящие"], ["next", "Следующие"], ["doing", "В работе"], ["wait", "Ждёт"], ["done", "Готово"]];
   const RANK = {late: 0, doing: 1, wait: 2, next: 3, inbox: 4};
   const COLORS = ["c1", "c2", "c3", "c4", "c5", "c6", "artem", "claude", "codex", "ext"];
@@ -22,6 +22,7 @@
   let cardSeq = 0, logSeq = 0, peopleSeq = 0, toastTimer = 0;
   let P = null, pcard = null, pmode = "view", pid = null, secret = null;
   let boardWho = "", drag = null, suppressClick = 0, waitEdit = null, aiEdit = null;
+  let controlSeq = 0, controlData = null;
   let uploads = [], upSeq = 0, pumping = false, dropDepth = 0;
 
   const $ = id => document.getElementById(id);
@@ -54,7 +55,7 @@
   const lampOf = t => isLate(t) ? "late" : t.status;
   const recent = t => !isOpen(t) && !!t.done_on && t.done_on >= addDays(today(), -CLOSED_DAYS);
   const weekDone = t => t.status === "done" && !!t.done_on && t.done_on >= addDays(today(), -7);
-  const stepText = t => lampOf(t) === "wait" && t.wait ? "ждём: " + t.wait : (t.next || "");
+  const stepText = t => t.status === "wait" && t.wait ? "ждём: " + t.wait : (t.next || "");
   const dkey = t => t.due || t.check || "9999-12-31";
   const byOpen = (x, y) => dkey(x).localeCompare(dkey(y)) || String(y.updated_at).localeCompare(String(x.updated_at));
   // на доске внутри колонки: просроченное, потом то, что пора проверить, потом по ближайшей дате
@@ -80,10 +81,12 @@
 
   const QUICK = [
     ["mine", "Мои задачи", "Задачи, которые держите вы", t => !!S.me && t.holder === S.me.id],
+    ["doing", "В работе", "Задачи, которые сейчас выполняются", t => t.status === "doing"],
+    ["plan", "План", "Следующие и входящие задачи: ещё не взяты в работу", t => t.status === "next" || t.status === "inbox"],
     ["models", "На моделях", "Задачи, которые держат модели", t => !!t.holder && !!ACT[t.holder] && ACT[t.holder].kind === "model"],
     ["late", "Просрочено", "Срок прошёл, задача не закрыта", isLate],
     ["check", "Пора проверить", "Наступила дата проверки: пора посмотреть, пришло ли то, чего ждём", isCheck],
-    ["wait", "Ждут ответа", "Ждём человека, конвейер или решение", t => isOpen(t) && t.status === "wait"]
+    ["wait", "Ожидания", "Ждём человека, конвейер или решение", t => t.status === "wait"]
   ];
 
   // ---------- связь с сервером ----------
@@ -139,7 +142,7 @@
   const visibleProjects = a => a.projects.filter(p => !p.archived);
   // Журнал и участники грузятся отдельно — их не перерисовываем на каждое изменение задач;
   // доску не перерисовываем, пока по ней тащат карточку
-  const liveMain = () => route.view !== "log" && route.view !== "people" && !(drag && drag.on) && !aiEdit;
+  const liveMain = () => route.view !== "log" && route.view !== "people" && route.view !== "control" && route.view !== "usage" && !(drag && drag.on) && !aiEdit;
 
   function applyTask(task) {
     const lite = Object.assign({}, task, {has_notes: !!task.notes});
@@ -153,7 +156,9 @@
 
   async function refresh(force) {
     try {
-      if (!await loadState(force) || gate) return;
+      const changed = await loadState(force);
+      if (route.view === "control" && !gate) renderControl();
+      if (!changed || gate) return;
       renderTeam();
       renderSide();
       if (liveMain()) renderMain();
@@ -255,42 +260,64 @@
   const runMins = r => { const a = r.started_at ? new Date(r.started_at) : null, b = r.finished_at ? new Date(r.finished_at) : new Date(); return a ? Math.max(0, Math.round((b - a) / 60000)) : null; };
   const hasLiveRuns = () => !!S && S.tasks.some(t => t.run && RUN_ACTIVE.includes(t.run.status));
 
+  function sharedBudgetReady(exId) {
+    const r = (S.runners || {})[exId] || {}, version = /^orchestra-(\d+)$/.exec(r.version || '');
+    return r.budget_policy ? r.budget_policy === 'weekly_share_v1' : !!(version && Number(version[1]) >= 4);
+  }
   function weekLine(exId) {
     const r = (S.runners || {})[exId], s = S.ai || {};
     const seen = r ? (r.online ? "исполнитель в сети" : "исполнитель не в сети с " + stamp(r.seen)) : "исполнитель ещё не запускался";
+    if (r && r.engine === "orchestra") return seen + " · ведущий " + r.default_model + " · усилие " + r.default_effort +
+      (sharedBudgetReady(exId) ? ". Общий бюджет пересчитывается в долю недели по окнам аккаунтов." : ". Общий бюджет подготовлен; текущий координатор ещё не применяет новую политику.");
     const week = r && r.week != null ? "неделя израсходована на " + fmtPct(r.week) + (r.week_resets ? " (сброс " + tsStamp(r.week_resets) + ")" : "") + (r.usage_at ? ", данные " + tsStamp(r.usage_at) : "") : "расход недели станет известен с первой сессией";
     return seen + " · " + week + " · потолок " + fmtPct(s.ceiling);
   }
 
   function runFormHTML(t) {
     const models = myModels(), ai = aiPick(aiChain("task", t)), s = S.ai || {};
-    const opts = models.map(m => { const r = (S.runners || {})[m.id]; return '<option value="' + esc(m.id) + '">' + esc(m.name) + (r && r.online ? " — в сети" : " — не в сети") + '</option>'; }).join("");
+    const executor = models.find(m => m.id === t.holder) || models[0];
+    const selected = (S.runners || {})[executor && executor.id] || {}, orchestral = selected.engine === "orchestra";
+    const model = orchestral ? (t.model || selected.default_model || "") : ai.model;
+    const effort = orchestral ? (t.effort || selected.default_effort || "high") : ai.effort;
+    const original = (card.runs || []).find(r => !r.resume_of && r.message);
+    const message = t.prompt || (original && original.message) || "";
+    const opts = models.map(m => { const r = (S.runners || {})[m.id]; return '<option value="' + esc(m.id) + '"' + (executor && executor.id === m.id ? ' selected' : '') + '>' + esc(m.name) + (r && r.online ? " — в сети" : " — не в сети") + '</option>'; }).join("");
     return '<form class="form" data-form="run" novalidate><h2>Передать в работу ИИ</h2>' +
       '<label class="f"><span>Кто выполнит</span><select class="sel" name="executor">' + opts + '</select></label>' +
-      '<p class="hint" id="run-week">' + esc(models.length ? weekLine(models[0].id) : "") + '</p>' +
-      '<div class="row2"><label class="f"><span>Модель</span><input class="inp mono" name="model" list="ai-models" maxlength="60" value="' + esc(ai.model) + '" placeholder="по умолчанию" autocomplete="off" spellcheck="false"></label>' +
-      '<label class="f"><span>Усилие</span><input class="inp mono" name="effort" list="ai-efforts" maxlength="60" value="' + esc(ai.effort) + '" placeholder="по умолчанию" autocomplete="off" spellcheck="false"></label></div>' + AI_LISTS +
-      '<label class="f"><span>Что сделать</span><textarea class="ta" name="message" maxlength="4000" rows="4" placeholder="поручение: с него начнётся сессия">' + esc(t.prompt || "") + '</textarea></label>' +
+      '<p class="hint" id="run-week">' + esc(executor ? weekLine(executor.id) : "") + '</p>' +
+      '<div class="row2"><label class="f"><span>Модель</span><input class="inp mono" name="model" list="ai-models" maxlength="60" value="' + esc(model) + '" placeholder="по умолчанию" autocomplete="off" spellcheck="false"></label>' +
+      '<label class="f"><span>Усилие</span><input class="inp mono" name="effort" list="ai-efforts" maxlength="60" value="' + esc(effort) + '" placeholder="по умолчанию" autocomplete="off" spellcheck="false"></label></div>' + AI_LISTS +
+      '<label class="f"><span>Что сделать</span><textarea class="ta" name="message" maxlength="4000" rows="4" placeholder="поручение: с него начнётся сессия">' + esc(message) + '</textarea></label>' +
       '<details class="f"><summary>Описание карточки — ИИ прочтёт и его</summary><textarea class="ta" name="notes" maxlength="20000" rows="6">' + esc(t.notes || "") + '</textarea></details>' +
       '<div class="row2"><label class="f"><span>Бюджет, % недели</span><input class="inp" name="budget" inputmode="decimal" value="' + esc(String(s.budget != null ? s.budget : 3).replace(".", ",")) + '" autocomplete="off"></label>' +
       '<label class="f"><span>Время, минут</span><input class="inp" name="minutes" inputmode="numeric" value="' + esc(String(s.minutes != null ? s.minutes : 60)) + '" autocomplete="off"></label></div>' +
-      '<p class="hint">Вышло время или бюджет — сессия останавливается, разговор сохраняется: продолжить можно ответом. Процент недели общий для аккаунта — в него попадает и ваша работа в это время.</p>' +
+      '<p class="hint" id="run-limit-hint">' + runLimitHint(orchestral, executor && executor.id) + '</p>' +
       '<div class="formbar"><button class="btn primary" type="submit">Передать в работу</button><button class="btn" type="button" data-askonly>Только оставить сообщение</button><button class="btn" type="button" data-cancel>Отмена</button></div></form>';
+  }
+
+  function runLimitHint(orchestral, exId) {
+    if (orchestral && !sharedBudgetReady(exId)) return "Выбранное время применяется. Политика общей доли недели подготовлена, но ожидает обновления занятого координатора; автоматическая остановка по процентам ещё не включена.";
+    return orchestral ? "Общий бюджет команды: одна доля недели. Расход аккаунтов суммируется после пересчёта: для окна30дней 5% недели =1,17 п.п. месячного лимита. Короткие окна действуют отдельно. Неизвестная квота запрещает запуск участника. Проверка раз в минуту учитывает прирост всего аккаунта, включая другие чаты. Выбранное время применяется отдельно." :
+      "Вышло время или бюджет — сессия останавливается, разговор сохраняется: продолжить можно ответом. Процент недели общий для аккаунта — в него попадает и ваша работа в это время.";
   }
 
   function runsHTML(t, can) {
     const runs = card.runs || [];
     if (!runs.length) return "";
     const r = runs[0], mins = runMins(r), canRun = can && myModels().some(m => m.id === r.executor);
+    const nextExecutor = myModels().find(m => m.id === t.holder), changedExecutor = nextExecutor && nextExecutor.id !== r.executor;
     const meta = [actorName(r.executor), r.model, r.effort ? "усилие " + r.effort : "", mins != null ? mins + " мин" : "",
       r.spent != null ? fmtPct(r.spent) + " недели" : ""].filter(Boolean).join(" · ");
     let h = '<section class="runbox run-' + r.status + '"><h3 class="subhead">Сессия ИИ</h3><p class="runhead"><span class="pill run-' + r.status + '">' + RUN_RU[r.status] + '</span><span class="muted">' + esc(meta) + '</span></p>';
     if (r.reason) h += '<p class="muted">' + esc(r.reason) + '</p>';
+    const orchestra = r.orchestra || ((S.runners || {})[r.executor] || {}).engine === "orchestra";
+    if (orchestra) h += '<div class="orchestra-view" data-orchestra-run="' + r.id + '" data-can-control="' + (canRun ? "1" : "0") + '"><h3>Оркестр</h3><p class="muted">Загружаю участников…</p></div>';
     if (r.status === "asked" && r.question) h += '<p class="notes runq">' + linkify(r.question) + '</p>';
-    else if (r.status === "blocked" && r.bg) h += '<p class="hint">Ждёт разрешения на том компьютере: <span class="mono">claude attach ' + esc(r.bg) + '</span></p>';
+    else if (r.status === "blocked" && r.bg && !orchestra) h += '<p class="hint">Ждёт разрешения на том компьютере: <span class="mono">claude attach ' + esc(r.bg) + '</span></p>';
     if (r.result && r.status !== "asked") h += '<details' + (r.status === "done" ? " open" : "") + '><summary>Последний ответ сессии</summary><p class="notes">' + linkify(r.result) + '</p></details>';
     if (canRun && RUN_ACTIVE.includes(r.status)) h += '<div class="actions"><button class="btn small" type="button" data-runstop="' + r.id + '"' + (r.stop_requested ? " disabled" : "") + '>' + (r.stop_requested ? "Останавливается…" : r.status === "queued" ? "Отменить" : "Остановить") + '</button></div>';
-    else if (canRun && r.status !== "cancelled") h += '<form class="comment" data-form="runreply" data-runid="' + r.id + '"><textarea class="ta short" name="message" maxlength="4000" placeholder="' + (r.status === "asked" ? "ответ на вопрос" : "что дальше — продолжит ту же сессию") + '" aria-label="Ответ в сессию"></textarea><div><button class="btn small primary" type="submit">Продолжить сессию</button></div></form>';
+    else if (canRun && changedExecutor) h += '<p class="hint">Теперь задачу держит ' + esc(nextExecutor.name) + '. Нажмите «Выполнить: ' + esc(nextExecutor.name) + '», чтобы передать поручение новому исполнителю.</p>';
+    else if (canRun && r.status !== "cancelled") h += '<form class="comment" data-form="runreply" data-runid="' + r.id + '"><textarea class="ta short" name="message" maxlength="4000" placeholder="' + (r.status === "asked" ? "ответ на вопрос" : "что дальше — продолжит ту же сессию") + '" aria-label="Ответ в сессию"></textarea><div><button class="btn small primary" type="submit">Продолжить: ' + esc(actorName(r.executor)) + '</button></div></form>';
     if (runs.length > 1) h += '<details><summary>Прошлые запуски · ' + (runs.length - 1) + '</summary><ul class="plist">' + runs.slice(1).map(x => '<li><span class="pill run-' + x.status + '">' + RUN_RU[x.status] + '</span><span class="grow">' + esc(short(x.message, 90)) + '</span><span class="hint">' + esc(stamp(x.created_at)) + '</span></li>').join("") + '</ul></details>';
     return h + '</section>';
   }
@@ -340,7 +367,7 @@
     const cnt = l => l.filter(isOpen).length;
     const expanded = route.view === "a" ? route.id : route.view === "p" && AREA_OF[route.id] ? AREA_OF[route.id].id : null;
     const item = (view, id, label, n, cls) => '<button class="side-item' + (cls ? " " + cls : "") + '" type="button" data-nav="' + view + (id ? ":" + esc(id) : "") + '" aria-current="' + (route.view === view && (!id || route.id === id)) + '">' + label + '<span class="n">' + n + '</span></button>';
-    let h = item("overview", "", ICON_GRID + "Обзор проектов", "") + item("all", "", ICON_LIST + "Все задачи", cnt(S.tasks)) + item("board", "", ICON_BOARD + "Доска", "") + item("log", "", ICON_LOG + "Журнал", "") + item("people", "", ICON_PEOPLE + "Участники", "");
+    let h = item("overview", "", ICON_GRID + "Обзор проектов", "") + item("all", "", ICON_LIST + "Все задачи", cnt(S.tasks)) + item("board", "", ICON_BOARD + "Доска", "") + item("control", "", ICON_BOARD + "Управление", "") + item("usage", "", ICON_GRID + "Лимиты", "") + item("log", "", ICON_LOG + "Журнал", "") + item("people", "", ICON_PEOPLE + "Участники", "");
     h += '<div class="side-group">Подборки</div>';
     QUICK.forEach(([id, label]) => { h += item("q", id, label, cnt(listFor({view: "q", id})) || ""); });
     h += '<div class="side-group">Проекты</div>';
@@ -350,7 +377,7 @@
         h += item("p", p.id, esc(p.name) + icons(a, p), cnt(listFor({view: "p", id: p.id})) || "", "sub" + (p.paused ? " paused" : ""));
       });
     });
-    $("side").innerHTML = h;
+    $("side").innerHTML = h + (window.PultDesign ? window.PultDesign.picker() : "");
   }
 
   // ---------- правая часть ----------
@@ -385,7 +412,7 @@
       return '<header class="mhead"><div class="mhead-row"><div class="mhead"><div class="crumbs">' + (a ? '<button class="linkbtn" type="button" data-nav="a:' + esc(a.id) + '">' + esc(a.name) + '</button>' : "") + '</div><h1>' + esc(p.name) + '</h1><p>' + esc(bits.join(" · ")) + '</p>' + (refs ? '<p class="mono">' + esc(refs) + '</p>' : "") + aiHead("project", p) + '</div>' +
         '<div class="actions"><button class="btn small" type="button" data-board="p:' + esc(p.id) + '">' + ICON_BOARD + 'Доской</button>' + (canEdit(p.id) ? '<button class="btn small" type="button" data-new="' + esc(p.id) + '">+ Задача в проект</button>' : "") + '</div></div></header>';
     }
-    return '<header class="mhead"><div class="crumbs">Все проекты</div><h1>Все задачи</h1><p>Открытых ' + openN + ', закрытых ' + closedN + '. Сверху то, что требует внимания.</p>' + (r.view === "all" ? aiHead("pult", null) : "") + '</header>';
+    return '<header class="mhead"><div class="crumbs">Все проекты</div><h1>Все задачи</h1><p>Открытых ' + openN + ', закрытых ' + closedN + '. Работа, план и ожидания показаны отдельно.</p>' + (r.view === "all" ? aiHead("pult", null) : "") + '</header>';
   }
 
   function trow(t, ts) {
@@ -398,14 +425,24 @@
       '<span class="tt"><span class="t">' + hl(t.title, ts) + '</span><span class="meta">' + hl(where + (st ? " · " + st : ""), ts) + esc(extra) + '</span></span>' +
       '<span class="dslot">' + dateChip(t) + '</span>' + av(t.holder) + '</button>';
   }
-  const group = (k, label, items, ts) => '<section class="group"><div class="gtitle"><i class="lamp ' + k + '"></i>' + esc(label) + '<span class="n">' + items.length + '</span></div>' + items.map(t => trow(t, ts)).join("") + '</section>';
+  const group = (k, label, items, ts) => '<section class="group" data-group="' + k + '"><div class="gtitle"><i class="lamp ' + k + '"></i>' + esc(label) + '<span class="n">' + items.length + '</span></div>' + items.map(t => trow(t, ts)).join("") + '</section>';
+  function queueSummary(list) {
+    const n = status => list.filter(t => t.status === status).length;
+    return '<div class="queue-summary" aria-label="Состояние очереди">' +
+      '<span>В работе <b>' + n("doing") + '</b></span>' +
+      '<span>План <b>' + (n("next") + n("inbox")) + '</b></span>' +
+      '<span>Ожидания <b>' + n("wait") + '</b></span></div>';
+  }
   const noAccess = () => '<p class="empty-main">Вам пока не выдан доступ ни к одному проекту. Доступ выдаёт владелец Пульта.</p>';
 
   function renderMain() {
     const main = $("main");
     main.classList.toggle("wide", !gate && route.view === "board");
+    main.parentElement.classList.toggle('usage-layout', !gate && route.view === 'usage');
     if (gate) { main.innerHTML = gateHTML(); return; }
     if (!S) return;
+    if (route.view === "control") { renderControl(); return; }
+    if (route.view === "usage") { window.PultUsagePage.mount(main, {api, esc, stamp, actorName}); return; }
     if (route.view === "people") { renderPeople(); return; }
     if (route.view === "overview") { main.innerHTML = overviewHTML(); return; }
     if (route.view === "log") { renderLog(); return; }
@@ -414,7 +451,7 @@
     const found = ts.length ? list.filter(t => matches(t, ts)) : list;
     let body = "", shown = 0;
     OPEN_GROUPS.forEach(([k, label]) => {
-      const items = found.filter(t => isOpen(t) && lampOf(t) === k).sort(byOpen);
+      const items = found.filter(t => t.status === k).sort(byBoard);
       if (!items.length) return;
       shown += items.length;
       body += group(k, label, items, ts);
@@ -432,17 +469,144 @@
     if (!shown) body = ts.length
       ? '<p class="empty-main">Ничего не нашлось. Поиск смотрит в номер задачи, название, раздел и проект, следующий шаг, поле «ждём» и имя того, кто держит задачу.</p>'
       : !S.projects.length ? noAccess() : '<p class="empty-main">Здесь пока нет открытых задач.</p>';
-    main.innerHTML = h + body + more;
+    main.innerHTML = h + (S.projects.length ? queueSummary(found) : "") + body + more;
   }
+
+  function controlHead() {
+    return '<header class="mhead"><h1>Управление</h1><p>Задачи, исполнители и запросы оркестра.</p>' +
+      '<details class="control-help"><summary>Как передаются команды</summary><p class="hint">Поручение ждёт исполнителя, пока с ним нет связи. Пульт показывает результат после подтверждения. Терминалы Reeves доступны на том ПК, где запущен оркестр.</p></details></header>';
+  }
+  function controlLimits(data) {
+    const quota = window.PultQuota;
+    const entries = quota && data ? (data.sources || []).flatMap(source => {
+      const snapshot = {...source.observation.snapshot, source_online: source.online};
+      return (snapshot.providers || []).flatMap(item => quota.classify(item, snapshot).map(group => {
+        const label = item.provider === "google" ? "Google · " + group.label : group.label;
+        const value = group.tone === "unknown" ? "нет свежих данных" : quota.number(group.remaining, group.approximate);
+        const windowLabel = group.tone !== "unknown" && group.window ? " · " + (group.window.label || group.window.id) : "";
+        return '<li><b>' + esc(label) + '</b><span>' + esc(value + windowLabel) + '</span>' +
+          (data.sources.length > 1 ? '<small>' + esc(source.host) + '</small>' : '') + '</li>';
+      }));
+    }) : [];
+    return '<section class="control-limits"><div class="control-section-head"><h2>Лимиты</h2><a href="#usage">Окна и обновление</a></div>' +
+      (entries.length ? '<ul>' + entries.join("") + '</ul>' :
+        '<p class="hint">' + (data ? 'Исполнители ещё не передали доступный снимок.' : 'Источник лимитов сейчас недоступен.') + '</p>') + '</section>';
+  }
+  function controlNativeQueue(runs) {
+    const rows = runs.flatMap(run => (run.monitor?.agents || [])
+      .filter(agent => !agent.ended && ["permission", "attention"].includes(agent.status))
+      .map(agent => {
+        const kind = agent.status === "permission" ? "Запрос разрешения" : "Требуется проверить экран";
+        return '<li><div><b>' + kind + ' · ' + esc(agent.provider) + '</b><p>' +
+          esc(run.task + " · " + run.title) + '</p>' +
+          (!run.monitor.fresh ? '<p class="hint">Снимок устарел. Дождитесь обновления координатора.</p>' : '') +
+          '</div><button class="btn" type="button" data-task="' + esc(run.task) + '">Открыть карточку</button></li>';
+      }));
+    return rows.length ? '<section class="control-native"><h2>Действия в клиентах</h2><ul>' +
+      rows.join("") + '</ul></section>' : "";
+  }
+  function controlGroupDetails(run) {
+    const agents = run.monitor?.agents || [];
+    if (!agents.length) return "";
+    const delivery = {waiting:"ожидает доставки",confirmed:"доставка подтверждена",blocked:"доставка остановлена"};
+    const states = {starting:"запускается", working:"работает", ready:"ожидает ввода", observing:"наблюдение",
+      permission:"запрос разрешения", attention:"нужно проверить экран", asked:"ждёт ответа",
+      paused:"на паузе", done:"завершено", ended:"завершён", failed:"ошибка"};
+    return '<ul class="control-agents">' + agents.map(agent => {
+      const name = [agent.provider, agent.model, agent.effort].filter(Boolean).join(" · ");
+      const role = agent.id === run.monitor.leader ? "временный ведущий" : "";
+      const state = agent.ended ? "завершён" : states[agent.status] || "состояние уточняется";
+      return '<li><b>' + esc(name) + '</b><span>' +
+        esc([role, state, delivery[agent.delivery] || "доставка не подтверждена"].filter(Boolean).join(" · ")) +
+        '</span></li>';
+    }).join("") + '</ul>';
+  }
+  function controlHandoffs(items, leaders) {
+    const labels = {waiting_release:"ждёт освобождения рабочей области",waiting_accept:"ждёт получателя",
+      accepted:"принята",cancelled:"отменена",waiting_apply:"ждёт координатора",applied:"применена"};
+    const rows = [
+      ...(items || []).map(item => ({...item, label: item.kind === "delegate" ? "Подзадача" : "Передача работы"})),
+      ...(leaders || []).map(item => ({...item, label: "Смена ведущего"}))
+    ];
+    return rows.length ? '<details class="control-handoffs" data-control-details="handoffs"><summary>Передача работы</summary><ul>' +
+      rows.map(row => '<li><b>' + row.label + ' · ' + esc(labels[row.status] || row.status) + '</b>' +
+        '<span>' + esc([row.task, row.to_executor, row.to_host].filter(Boolean).join(" · ")) + '</span>' +
+        (row.waiting_reason ? '<p class="hint">' + esc(row.waiting_reason) + '</p>' : '') + '</li>').join("") +
+      '</ul></details>' : "";
+  }
+  async function renderControl() {
+    const seq = ++controlSeq;
+    const active = document.activeElement;
+    if ([...$("main").querySelectorAll('[data-control-form] textarea')].some(x => x.value.trim()) || ($("main").querySelector('[data-control-form]') && active && $("main").contains(active) && /TEXTAREA|SELECT|BUTTON/.test(active.tagName))) return;
+    if (!controlData) $("main").innerHTML = controlHead() + '<p class="muted">Читаю состояния…</p>';
+    try {
+      const [data, usage] = await Promise.all([
+        api("GET", "/api/control-center"),
+        api("GET", "/api/usage").catch(() => null)
+      ]);
+      if (seq !== controlSeq || route.view !== "control") return;
+      controlData = data;
+      const questions = r => [...new Set([r.question, ...(r.monitor?.questions || []).map(q => q.text)].filter(Boolean))];
+      const needsAnswer = r => r.status === "asked" || (RUN_ACTIVE.includes(r.status) && questions(r).length > 0);
+      const groups = [["Нужен ваш ответ", "asked", needsAnswer], ["В работе и в очереди", "active", r => RUN_ACTIVE.includes(r.status) && !needsAnswer(r)], ["Недавние", "recent", r => !RUN_ACTIVE.includes(r.status) && !needsAnswer(r)]];
+      const rows = list => list.map(r => {
+        const origins = {request:"заявка",task:"карточка",project:"проект",area:"раздел",pult:"настройки Пульта",configured:"настройки координатора",registry:"настройки участника",legacy_request:"прежняя заявка; исходный уровень не сохранён"};
+        const sources = r.profile_sources || {};
+        const labels = {message: "Передать уточнение", continue: "Продолжить новой заявкой", checkpoint: "Сохранить состояние", stop: r.status === "queued" ? "Отменить заявку" : "Остановить", pause: "Пауза", resume: "Снять паузу"};
+        const actions = r.actions || [], runner = r.runner || {};
+        const ordered = actions.slice().sort((a,b) => ["message","continue","checkpoint","pause","resume","stop"].indexOf(a) - ["message","continue","checkpoint","pause","resume","stop"].indexOf(b));
+        const options = ordered.map(a => '<option value="' + a + '">' + labels[a] + '</option>').join("");
+        return '<article class="control-card" data-run-state="' + esc(r.status) + '"><div class="control-top"><button class="linkbtn" data-task="' + esc(r.task) + '">' + esc(r.task) + '</button><span class="pill run-' + esc(r.status) + '">' + esc(RUN_RU[r.status] || r.status) + '</span><span class="hint">#' + r.id + '</span></div><h2>' + esc(r.title) + '</h2><p class="control-profile">' + esc(r.executor_name) + ' · ' + esc(r.model || "модель не указана") + ' · ' + esc(r.effort || "усилие не указано") + '</p><p class="control-health ' + (runner.online ? "online" : "offline") + '">' + (runner.online ? "Исполнитель на связи" : "Нет свежей связи с исполнителем") + (runner.seen ? ' · ' + esc(stamp(runner.seen)) : " · ещё не подключался") + '</p>' +
+          '<details class="control-details" data-control-details="run-'+r.id+'"><summary>Участники, параметры и связь</summary><p class="hint">Источник модели: '+esc(origins[sources.model] || "не сохранён")+' · усилия: '+esc(origins[sources.effort] || "не сохранён")+'</p>' +
+          (runner.host ? '<p class="hint">Хост · '+esc(runner.host)+'</p>' : "") + controlGroupDetails(r) +
+          (r.snapshot_at ? '<p class="hint">Состояние группы: ' + esc(r.phase || "неизвестно") + ' · снимок ' + esc(stamp(r.snapshot_at)) + '</p>' : "") +
+          (r.reason ? '<p class="hint">' + esc(r.reason) + '</p>' : "") + '</details>' +
+          questions(r).map(text => '<p class="control-question">' + esc(text) + '</p>').join("") +
+          (r.last_control ? '<p class="control-receipt" role="status">Последняя команда: ' + esc(labels[r.last_control.kind] || r.last_control.kind) + ' · ' + esc(({pending:"в очереди",claimed:"принята исполнителем",delivered:"доставлена",failed:"ошибка"})[r.last_control.status] || r.last_control.status) + (r.last_control.result ? ' · ' + esc(r.last_control.result) : "") + '</p>' : "") +
+          (options ? '<form data-control-form="' + r.id + '" class="control-form"><label class="f"><span>Действие</span><select class="inp" name="action">' + options + '</select></label><label class="f"><span>Поручение или ответ</span><textarea class="ta short" name="text" maxlength="4000" placeholder="Напишите, что сделать или что ответить"></textarea></label><button class="btn primary" type="submit">' + esc(labels[ordered[0]] || "Передать") + '</button><p class="hint" role="status"></p></form>' : '<p class="hint">' + (r.active_task_run && r.active_task_run !== r.id ? 'Продолжение уже передано в заявку #' + r.active_task_run : 'Управление доступно владельцу исполнителя с правом править проект.') + '</p>') +
+          (window.PultOwnerLead?.render(r.id, r.leader_control) || "") + '</article>';
+      }).join("");
+      const focus = document.activeElement;
+      if ([...$("main").querySelectorAll('[data-control-form] textarea')].some(x => x.value.trim()) || (focus && $("main").contains(focus) && /TEXTAREA|SELECT|BUTTON/.test(focus.tagName))) return;
+      const componentNames = {cli:"Клиент",auth:"Вход",guard:"Сторож",memory:"Память",mcp:"MCP",quota:"Источник квоты",delivery:"Доставка"};
+      const readinessNames = {detected:"обнаружен",configured:"настроен",unverified:"не проверено",unavailable:"недоступно",stale:"проверка устарела",failed:"ошибка",reported_verified:"подтверждено координатором"};
+      const participants = (data.participants || []).map(group => '<section class="control-group"><h2>Участники · '+esc(group.executor_name)+'</h2><p class="hint">'+esc(group.host || "хост не указан")+' · '+(group.online ? "на связи" : "нет свежей связи")+' · наблюдение '+esc(new Date(group.observed_at*1000).toLocaleString())+'</p><div class="control-grid">'+group.participants.map(item => '<article class="control-card"><h3>'+esc(item.participant_id)+'</h3><p>'+esc(item.cli_version || "версия клиента не подтверждена")+'</p><dl>'+Object.entries(item.components).map(([key,proof])=>'<dt>'+esc(componentNames[key] || key)+'</dt><dd>'+esc(readinessNames[proof.status] || "неизвестно")+'</dd>').join("")+'</dl><p class="hint">Проекты: '+item.projects.map(esc).join(", ")+'</p></article>').join("")+'</div></section>').join("");
+      const openDetails = new Set([...$("main").querySelectorAll('[data-control-details][open]')].map(el=>el.dataset.controlDetails));
+      const summary = '<nav class="control-summary" aria-label="Сводка сессий">'+groups.map(([title,key,pred])=>'<button type="button" data-control-jump="'+key+'"'+(key === 'asked' ? ' data-tone="warn"' : '')+'><b>'+data.runs.filter(pred).length+'</b>'+({asked:'Нужен ответ',active:'В работе',recent:'Недавние'})[key]+'</button>').join('')+'</nav>';
+      $("main").innerHTML = controlHead() + summary + controlNativeQueue(data.runs) +
+        controlHandoffs(data.handoffs, data.leader_changes) + controlLimits(usage) +
+        '<p class="hint">Обновлено ' + esc(stamp(data.updated_at)) + ' · последние ' + data.recent_limit + ' завершённых</p>' +
+        groups.map(([title,key,pred]) => { const list=data.runs.filter(pred); return list.length ? '<section class="control-group" data-control-group="'+key+'"><h2>' + title + ' · ' + list.length + '</h2><div class="control-grid">' + rows(list) + '</div></section>' : ""; }).join("") +
+        (!data.runs.length ? '<p class="empty-main">В доступных проектах пока нет сессий. Откройте задачу и нажмите «Выполнить».</p>' : "") +
+        (participants ? '<details class="control-participants" data-control-details="participants"><summary>Исполнители и готовность подключений</summary>'+participants+'</details>' : '');
+      $("main").querySelectorAll('[data-control-details]').forEach(el=>{if(openDetails.has(el.dataset.controlDetails)) el.open=true;});
+    } catch(e) { if (route.view === "control") { const note=$("main").querySelector('.control-error'); if(note) note.textContent=e.message; else $("main").insertAdjacentHTML("afterbegin", '<p class="control-error" role="alert">' + esc(e.message) + '</p>'); } }
+  }
+  document.addEventListener("submit", async ev => {
+    const form=ev.target.closest('[data-control-form]');
+    if (!form) return;
+    ev.preventDefault();
+    const action=form.elements.action.value, text=form.elements.text.value.trim(), note=form.querySelector('[role="status"]'), button=form.querySelector('button');
+    if ((action === "continue" || action === "message") && !text) { note.textContent="Введите поручение или ответ."; return; }
+    if ((action === "stop" || action === "pause") && !confirm(action === "stop" ? "Остановить только эту заявку?" : "Приостановить эту группу?")) return;
+    button.disabled=true;
+    try {
+      const result=await api("POST", "/api/control-center/run/" + form.dataset.controlForm, {action, text, message:text});
+      note.textContent=action === "continue" ? "Принята заявка #" + result.run.id + ". Исполнение зависит от связи с ПК." : action === "stop" ? (result.run.status === "cancelled" ? "Заявка отменена до запуска." : "Остановка запрошена. Ожидается подтверждение исполнителя.") : "Команда принята. Ожидается подтверждение исполнителя.";
+      form.elements.text.value=""; etag=null;
+      toast(note.textContent);
+      button.blur(); renderControl();
+    } catch(e) {note.textContent=e.message;} finally {button.disabled=false;}
+  });
 
   function overviewHTML() {
     const open = S.tasks.filter(isOpen);
-    const cnt = k => open.filter(t => lampOf(t) === k).length;
+    const cnt = k => open.filter(t => k === "late" ? isLate(t) : t.status === k).length;
     const stat = (k, n, label, nav) => '<button class="stat" type="button"' + (nav ? ' data-nav="' + nav + '"' : "") + '><i class="lamp ' + k + '"></i><b>' + n + '</b>' + label + '</button>';
     let h = '<header class="mhead"><div class="crumbs">Все проекты</div><h1>Обзор проектов</h1><p>По строке на проект: что в работе, что ждёт, ближайший шаг и кто его держит. Нажмите на строку, чтобы открыть проект.</p></header>';
     if (!S.projects.length) return h + noAccess();
-    h += '<div class="summary">' + stat("late", cnt("late"), "просрочено", "q:late") + stat("check", open.filter(isCheck).length, "пора проверить", "q:check") + stat("doing", cnt("doing"), "в работе", "all") +
-      stat("wait", cnt("wait"), "ждёт", "q:wait") + stat("next", cnt("next"), "следующие", "all") + stat("inbox", cnt("inbox"), "входящие", "all") + stat("done", S.tasks.filter(weekDone).length, "готово за неделю", "all") + '</div>';
+    h += '<div class="summary">' + stat("doing", cnt("doing"), "в работе", "q:doing") + stat("next", cnt("next") + cnt("inbox"), "план", "q:plan") + stat("wait", cnt("wait"), "ожидания", "q:wait") +
+      stat("late", cnt("late"), "просрочено", "q:late") + stat("check", open.filter(isCheck).length, "пора проверить", "q:check") + stat("done", S.tasks.filter(weekDone).length, "готово за неделю", "all") + '</div>';
     h += '<div class="ov">';
     areas().forEach(a => {
       const ps = visibleProjects(a);
@@ -451,7 +615,7 @@
       ps.forEach(p => {
         const openP = S.tasks.filter(t => t.project === p.id && isOpen(t));
         const u = openP.slice().sort((x, y) => (RANK[lampOf(x)] - RANK[lampOf(y)]) || byOpen(x, y))[0];
-        const c = k => openP.filter(t => lampOf(t) === k).length;
+        const c = k => openP.filter(t => k === "late" ? isLate(t) : t.status === k).length;
         const counts = [["late", "просрочено"], ["doing", "в работе"], ["wait", "ждёт"]].map(([k, l]) => c(k) ? '<span><i class="lamp ' + k + '"></i>' + l + ' ' + c(k) + '</span>' : "").join("") +
           (c("next") + c("inbox") ? '<span><i class="lamp next"></i>дальше ' + (c("next") + c("inbox")) + '</span>' : "");
         const name = '<span class="pname"><span class="pn">' + esc(p.name) + icons(a, p) + '</span><span class="sub">' + esc(p.paused ? "пауза с " + ddmm(p.paused) : p.note) + '</span></span>';
@@ -1103,7 +1267,13 @@
 
   function renderCard() {
     const d = $("drawer"), top = d.scrollTop;
+    const orchestra = d.querySelector('[data-orchestra-run]');
+    const metaOpen = d.querySelector('.task-meta')?.open;
     d.innerHTML = cardHTML();
+    if (metaOpen !== undefined && d.querySelector('.task-meta')) d.querySelector('.task-meta').open=metaOpen;
+    const next = d.querySelector('[data-orchestra-run]');
+    if (orchestra && next && orchestra.dataset.orchestraRun === next.dataset.orchestraRun &&
+        orchestra.dataset.canControl === next.dataset.canControl) next.replaceWith(orchestra);
     d.scrollTop = top;
   }
 
@@ -1118,7 +1288,6 @@
     let f = '<dl class="fields">';
     f += '<dt>Статус</dt><dd>' + statusbar + (isLate(t) ? '<span class="pill late">просрочено</span>' : "") + '</dd>';
     f += '<dt>Держит</dt><dd>' + (t.holder ? av(t.holder) + '<span>' + esc(actorName(t.holder)) + '</span><span class="muted">' + (who && who.kind === "model" ? "модель" : "человек") + (who && who.note ? ", " + esc(who.note) : "") + '</span>' : '<span class="muted">никто, задача свободна</span>') + '</dd>';
-    if (t.next) f += '<dt>' + (isOpen(t) ? "Следующий шаг" : "Итог") + '</dt><dd>' + linkify(t.next) + '</dd>';
     if (t.wait) f += '<dt>Ждём</dt><dd>' + linkify(t.wait) + (t.check ? '<span class="chipdate' + (isCheck(t) ? " check" : "") + '">проверить ' + ddmm(t.check) + '</span>' : "") + '</dd>';
     else if (t.check) f += '<dt>Проверить</dt><dd><span class="chipdate' + (isCheck(t) ? " check" : "") + '">' + ddmm(t.check) + '</span></dd>';
     if (t.due) f += '<dt>Срок</dt><dd><span class="chipdate' + (isLate(t) ? " late" : "") + '">' + ddmm(t.due) + '</span></dd>';
@@ -1134,24 +1303,32 @@
     const pass = passOpen && can ? '<div class="picker" role="group" aria-label="Кому передать">' + holderChoices(t.project, t.holder).map(({a: x, noacc}) => '<button class="chipbtn' + (noacc ? " noacc" : "") + '" type="button" data-holder="' + esc(x.id) + '" aria-pressed="' + (t.holder === x.id) + '"' + (noacc ? ' title="Не правит этот проект: задачу не увидит"' : "") + '>' + av(x.id) + esc(x.name) + (noacc ? " · нет доступа" : "") + '</button>').join("") +
       '<button class="chipbtn" type="button" data-holder="" aria-pressed="' + !t.holder + '">никто</button></div>' : "";
     const live = card.runs && card.runs[0] && RUN_ACTIVE.includes(card.runs[0].status);
-    const runBtn = S.me.kind === "person" && myModels().length && !live ? '<button class="btn primary" type="button" data-run>Выполнить</button>' : "";
+    const nextExecutor = myModels().find(m => m.id === t.holder);
+    const runBtn = S.me.kind === "person" && myModels().length && !live ? '<button class="btn primary" type="button" data-run>Выполнить' + (nextExecutor ? ': ' + esc(nextExecutor.name) : '') + '</button>' : "";
     const acts = can
       ? '<div class="actions">' + runBtn + (t.holder !== S.me.id ? '<button class="btn' + (runBtn ? "" : " primary") + '" type="button" data-take>Взять себе</button>' : "") +
         '<button class="btn" type="button" data-pass aria-expanded="' + passOpen + '">Передать</button><button class="btn" type="button" data-edit>Изменить</button><button class="btn" type="button" data-copy>Ссылка</button></div>' + pass
       : '<div class="actions"><button class="btn" type="button" data-copy>Ссылка</button><span class="muted">Только чтение: права править задачи этого проекта у вас нет.</span></div>';
     const ask = t.prompt ? '<section class="ask"><h3 class="subhead">' + MSG + 'Сообщение для ИИ' + (can ? '<button class="linkbtn" type="button" data-askclear>убрать</button>' : "") + '</h3><p class="notes">' + linkify(t.prompt) + '</p></section>' : "";
-    const notes = t.notes ? '<section><h3 class="subhead">Описание</h3><p class="notes">' + linkify(t.notes) + '</p></section>' : "";
+    const notes = t.notes ? '<section class="task-description"><h3 class="subhead">Описание</h3><p class="notes">' + linkify(t.notes) + '</p></section>' : "";
     const done = t.checklist.filter(c => c.on).length;
     const box = c => '<span class="box' + (c.on ? " on" : "") + '">' + (c.on ? CHECK : "") + '</span><span class="ct">' + esc(c.t) + '</span>';
-    const steps = '<section><h3 class="subhead">Шаги' + (t.checklist.length ? " · " + done + " из " + t.checklist.length : "") + '</h3>' +
+    const steps = '<section class="task-steps"><div class="task-progress"><h3 class="subhead">Шаги' + (t.checklist.length ? " · " + done + " из " + t.checklist.length : "") + '</h3>' + (t.checklist.length ? '<progress value="'+done+'" max="'+t.checklist.length+'" aria-label="Выполнено шагов: '+done+' из '+t.checklist.length+'"></progress>' : '') + '</div>' +
       (t.checklist.length ? '<ul class="checklist">' + t.checklist.map((c, i) => '<li>' + (can
         ? '<button class="cbtn' + (c.on ? " on" : "") + '" type="button" data-step="' + i + '" aria-pressed="' + c.on + '">' + box(c) + '</button>'
         : '<span class="cbtn ro' + (c.on ? " on" : "") + '">' + box(c) + '</span>') + '</li>').join("") + '</ul>' : (can ? "" : '<p class="muted">Шагов нет.</p>')) +
       (can ? '<form class="addstep" data-form="addstep"><input class="inp" name="t" maxlength="300" placeholder="Новый шаг" autocomplete="off" aria-label="Новый шаг"><button class="btn small" type="submit">Добавить</button></form>' : "") + '</section>';
     const comment = can ? '<form class="comment" data-form="comment"><textarea class="ta short" name="text" maxlength="4000" placeholder="Запись в журнал: что сделано, что решили" aria-label="Запись в журнал"></textarea><div><button class="btn small" type="submit">Записать в журнал</button></div></form>' : "";
     const jr = card.journal.length ? '<ol class="journal">' + card.journal.map(e => '<li>' + av(e.actor) + '<div>' + jentry(e, false) + '</div></li>').join("") + '</ol>' : '<p class="muted">Записей пока нет.</p>';
-    return drawerHead(t.key) + '<div class="task"><div class="task-top"><div class="crumbs">' + (a ? esc(a.name) + ' › ' : "") + esc(p ? p.name : t.project) + '</div><h2>' + esc(t.title) + '</h2></div>' +
-      f + acts + runsHTML(t, can) + ask + notes + steps + filesHTML(can) + '<section><h3 class="subhead">Журнал</h3>' + comment + '</section>' + jr + '</div>';
+    const focusText = t.status === "wait" && t.wait ? t.wait : t.next;
+    const focusTitle = !isOpen(t) ? "Итог" : t.status === "wait" && t.wait ? "Чего ждём" : "Следующий шаг";
+    const focus = '<section class="task-focus" data-status="'+esc(t.status)+'"><h3>'+focusTitle+'</h3><p>'+(focusText ? linkify(focusText) : 'Следующий шаг пока не указан.')+'</p></section>';
+    const glance = '<div class="task-glance"><span class="pill '+esc(t.status)+'">'+esc(STATUS[t.status])+'</span><span>'+esc(actorName(t.holder) || 'Никто не назначен')+'</span>'+(t.due ? '<span class="chipdate'+(isLate(t) ? ' late' : '')+'">до '+ddmm(t.due)+'</span>' : '')+'</div>';
+    const rights = can && S.owner && S.me.kind === "person" ?
+      '<details class="task-meta owner-card-rights" data-owner-rights-task="' + esc(t.key) +
+      '"><summary>Права модели по карточке</summary><div data-owner-rights-panel></div></details>' : "";
+    return drawerHead(t.key) + '<div class="task"><div class="task-top"><div class="crumbs">' + (a ? esc(a.name) + ' › ' : "") + esc(p ? p.name : t.project) + '</div><h2>' + esc(t.title) + '</h2>'+glance+'</div>' +
+      focus + acts + rights + ask + steps + notes + '<div class="task-files">'+filesHTML(can)+'</div><details class="task-meta" open><summary>О задаче и статусе</summary>'+ f + '</details>' + runsHTML(t, can) + '<section class="task-journal"><h3 class="subhead">Журнал</h3>' + comment + '</section>' + jr + '</div>';
   }
 
   function stepRow(c) {
@@ -1301,7 +1478,7 @@
       else if (k === "u" && v) u = v;
       else if ((k === "q" || k === "a" || k === "p") && v) r = {view: k, id: v};
       else if (k === "board") r = {view: k, id: v};
-      else if (k === "overview" || k === "all" || k === "log" || k === "people") r = {view: k};
+      else if (k === "overview" || k === "all" || k === "log" || k === "people" || k === "control" || k === "usage") r = {view: k};
     });
     if (u && !r) r = {view: "people"};
     return {r, t, u};
@@ -1691,6 +1868,14 @@
     if (ev.target.matches && ev.target.matches('form[data-form="run"] select[name="executor"]')) {
       const w = $("run-week");
       if (w) w.textContent = weekLine(ev.target.value);
+      const selected = (S.runners || {})[ev.target.value], f = ev.target.form;
+      const orchestral = selected && selected.engine === "orchestra";
+      const hint = $("run-limit-hint");
+      if (hint) hint.textContent = runLimitHint(orchestral, ev.target.value);
+      if (orchestral) {
+        f.elements.model.value = selected.default_model || "";
+        f.elements.effort.value = selected.default_effort || "high";
+      }
     }
   });
 

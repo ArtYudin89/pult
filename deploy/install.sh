@@ -30,6 +30,8 @@ if [ -n "$PULT_TG_TOKEN_FILE" ] && [ ! -f "$PULT_TG_TOKEN_FILE" ]; then
     exit 1
 fi
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' || { echo "нужен Python 3.9 или новее"; exit 1; }
+# Fail before touching the installed application if a source bundle is incomplete.
+PYTHONPATH="$SRC" python3 -c 'import pult_participants, pult_usage, pult_global_usage, pult_handoff, pult_duty'
 
 id pult >/dev/null 2>&1 || useradd --system --home-dir "$DATA" --no-create-home --shell /usr/sbin/nologin pult
 install -d -o root -g root -m 0755 "$APP" "$APP/static" "$APP/static/fonts"
@@ -41,6 +43,9 @@ if [ -f "$DB" ]; then
     echo "копия базы до выкладки: $DATA/backup/before-deploy.db"
 fi
 install -m 0644 "$SRC/server/pult_server.py" "$APP/pult_server.py"
+for module in pult_participants.py pult_usage.py pult_global_usage.py pult_handoff.py pult_duty.py; do
+    install -m 0644 "$SRC/$module" "$APP/$module"
+done
 for f in "$SRC"/server/static/*; do
     if [ -f "$f" ]; then install -m 0644 "$f" "$APP/static/"; fi
 done

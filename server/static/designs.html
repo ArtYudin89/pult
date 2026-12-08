@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="robots" content="noindex,nofollow">
+  <meta name="referrer" content="no-referrer">
+  <title>Три варианта Пульта</title>
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/static/design-gallery.css">
+  <script src="/static/design-gallery.js" defer></script>
+</head>
+<body>
+  <main class="comparison">
+    <a class="comparison-back" href="/#usage">Вернуться в Пульт</a>
+    <header class="comparison-heading"><h1>Один Пульт. Три взгляда.</h1><p>Сравните лимиты, управление и карточку задачи. Во всех вариантах одинаковые функции и демонстрационные данные.</p></header>
+    <div class="comparison-controls">
+      <fieldset><legend>Страница</legend><div class="comparison-switch" data-group="surface"><button type="button" data-value="usage" aria-pressed="true">Лимиты</button><button type="button" data-value="control" aria-pressed="false">Управление</button><button type="button" data-value="card" aria-pressed="false">Карточка</button></div></fieldset>
+      <fieldset><legend>Размер экрана</legend><div class="comparison-switch" data-group="width"><button type="button" data-value="390" aria-pressed="true">Телефон</button><button type="button" data-value="1280" aria-pressed="false">Компьютер</button></div></fieldset>
+    </div>
+    <p class="comparison-note">Это снимки на учебных примерах. Кнопка «Использовать» откроет ваши задачи в выбранном оформлении и запомнит выбор в этом браузере.</p>
+    <nav class="comparison-variants" aria-label="Вариант оформления"><button type="button" data-variant="clear" aria-pressed="true">Ясный</button><button type="button" data-variant="signal" aria-pressed="false">Сигнал</button><button type="button" data-variant="claude" aria-pressed="false">Фокус · Claude</button></nav>
+    <div class="comparison-grid">
+      <article class="comparison-card" data-variant="clear" data-active="true"><header><h2>Ясный</h2><span class="comparison-author">Codex · impeccable</span><p>Спокойный рабочий вариант. Привычная палитра, компактные блоки и минимум отвлекающих деталей.</p></header><a class="comparison-image" href="/static/design-previews/clear-usage-390.png" target="_blank" rel="noopener"><img src="/static/design-previews/clear-usage-390.png" width="390" height="950" alt="Ясный: лимиты на телефоне, демонстрационные данные"></a><div class="comparison-verdict"><p><b>Подходит:</b> быстро проверить состояние и продолжить работу.</p><p><b>Особенность:</b> самый близкий к привычному Пульту.</p><a class="btn primary comparison-apply" href="/?design=clear#usage">Использовать «Ясный»</a></div></article>
+      <article class="comparison-card" data-variant="signal" data-active="false"><header><h2>Сигнал</h2><span class="comparison-author">Codex · frontend-design</span><p>Больше места цифрам и связям между ними. На компьютере лимиты выстроены в широкие строки.</p></header><a class="comparison-image" href="/static/design-previews/signal-usage-390.png" target="_blank" rel="noopener"><img src="/static/design-previews/signal-usage-390.png" width="390" height="950" alt="Сигнал: лимиты на телефоне, демонстрационные данные"></a><div class="comparison-verdict"><p><b>Подходит:</b> сравнивать окна и управлять работой с компьютера.</p><p><b>Особенность:</b> крупные измерения и более плотные строки.</p><a class="btn primary comparison-apply" href="/?design=signal#usage">Использовать «Сигнал»</a></div></article>
+      <article class="comparison-card" data-variant="claude" data-active="false"><header><h2>Фокус</h2><span class="comparison-author">Claude Opus 5.5 · Factory</span><p>Мягкие серо-зелёные поверхности, фиолетовый акцент и больше воздуха вокруг текущего действия.</p></header><a class="comparison-image" href="/static/design-previews/claude-usage-390.png" target="_blank" rel="noopener"><img src="/static/design-previews/claude-usage-390.png" width="390" height="950" alt="Фокус Claude: лимиты на телефоне, демонстрационные данные"></a><div class="comparison-verdict"><p><b>Подходит:</b> вдумчиво читать карточки и работать с телефона.</p><p><b>Особенность:</b> крупнее текст, поэтому на экране меньше строк.</p><a class="btn primary comparison-apply" href="/?design=claude#usage">Использовать «Фокус»</a></div></article>
+    </div>
+    <footer class="comparison-footer"><p>Общее во всех вариантах: нижняя навигация на телефоне; видимые остатки по окнам; отдельное обозначение неизвестных и устаревших данных; вопросы исполнителей наверху; следующий шаг и действия в начале карточки.</p><p>Начните с «Ясного» для ежедневной работы или с «Фокуса», если хочется более свободного оформления. Каждый снимок открывается в полном размере.</p><a href="/#all">Открыть Пульт</a></footer>
+  </main>
+</body>
+</html>

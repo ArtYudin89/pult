@@ -1,0 +1,11 @@
+{
+  "manifest_version":3,
+  "name":"Пульт — квота Qwen",
+  "version":"0.1.2",
+  "description":"Читает видимый недельный Agent-лимит на странице использования Qwen и передаёт его локальному Пульту.",
+  "permissions":["alarms","storage"],
+  "host_permissions":["https://chat.qwen.ai/*","http://127.0.0.1/*"],
+  "background":{"service_worker":"background.js"},
+  "action":{"default_popup":"popup.html","default_title":"Квота Qwen"},
+  "content_scripts":[{"matches":["https://chat.qwen.ai/settings/usage-billing*"],"js":["content.js"],"run_at":"document_idle"}]
+}

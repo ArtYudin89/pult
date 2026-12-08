@@ -50,6 +50,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import pult_participants as participant_registry
+import pult_global_usage as global_usage
+import pult_handoff as handoff
+import pult_duty as duty_runner
+
 STATUSES = ("inbox", "next", "doing", "wait", "done", "dropped")
 CLOSED = ("done", "dropped")
 STATUS_RU = {"inbox": "Входящие", "next": "Следующие", "doing": "В работе",
@@ -76,7 +82,7 @@ COOKIE = "pult_s"
 SESSION_TOUCH_SEC = 600
 SESSION_TTL_DAYS = 180
 INVITE_DAYS = 7
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 10
 # Сессии ИИ по карточкам: заявку («Выполнить» на странице) забирает исполнитель на компьютере человека
 # (pult_runner.py с ключом модели) и отчитывается сюда. asked — сессия закончила ход вопросом человеку,
 # blocked — сессия жива и ждёт разрешения на том компьютере.
@@ -88,6 +94,44 @@ RUN_RU = {"queued": "в очереди", "started": "запускается", "w
 RUN_LIMITS = {"budget": ("Бюджет запуска", 3.0, 0.1, 100.0), "minutes": ("Время запуска", 60, 1, 1440),
               "ceiling": ("Потолок недели", 80.0, 1.0, 100.0)}
 RUNNER_ONLINE_SEC = 90       # исполнитель спрашивает Пульт раз в полминуты; дольше молчит — «не в сети»
+DELIVERY_STATES = {"waiting", "confirmed", "blocked"}
+
+
+def fresh_orchestra_snapshot(updated_at, now):
+    try:
+        stamp = dt.datetime.fromisoformat(updated_at.replace("Z", "+00:00"))
+    except (AttributeError, ValueError):
+        return False
+    return stamp.tzinfo is not None and 0 <= now - stamp.timestamp() < RUNNER_ONLINE_SEC
+
+
+def native_screen_matches(snapshot, agent, screen, now):
+    if not snapshot or not fresh_orchestra_snapshot(snapshot["updated_at"], now):
+        return False
+    group = json.loads(snapshot["snapshot"])
+    return any(
+        isinstance(item, dict) and item.get("id") == agent and not item.get("ended")
+        and item.get("status") in ("permission", "attention") and item.get("screen_sha") == screen
+        for item in (group.get("agents") or []))
+
+
+def control_monitor(snapshot, updated_at, now):
+    """Summarize the latest group without copying the native terminal into the monitor."""
+    agents = []
+    for agent in snapshot.get("agents") or []:
+        if not isinstance(agent, dict) or not isinstance(agent.get("id"), str):
+            continue
+        visible = {key: str(agent.get(key) or "")[:160] for key in
+                   ("id", "provider", "model", "effort", "role", "status")}
+        delivery = agent.get("delivery")
+        visible["delivery"] = delivery if isinstance(delivery, str) and delivery in DELIVERY_STATES else None
+        visible["ended"] = bool(agent.get("ended"))
+        agents.append(visible)
+    questions = [{"agent": str(item.get("agent") or "")[:160], "text": item["text"][:4000]}
+                 for item in (snapshot.get("questions") or [])
+                 if isinstance(item, dict) and isinstance(item.get("text"), str) and item["text"].strip()]
+    return {"leader": snapshot.get("leader"), "agents": agents, "questions": questions,
+            "fresh": fresh_orchestra_snapshot(updated_at, now)}
 POLL_WAIT_MAX = 25           # долгий опрос исполнителя: ответ сразу, как появится заявка
 TG_LINK_HOURS = 24           # ссылка привязки Telegram одноразовая и живёт сутки
 FILE_MAX = 25 << 20          # одно вложение
@@ -167,6 +211,26 @@ CREATE TABLE IF NOT EXISTS runs(
   result TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '', stop_requested INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS runs_task ON runs(task_id, id);
 CREATE INDEX IF NOT EXISTS runs_exec ON runs(executor, status);
+CREATE TABLE IF NOT EXISTS run_orchestra(
+  run_id INTEGER PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+  updated_at TEXT NOT NULL, snapshot TEXT NOT NULL DEFAULT '{}');
+CREATE TABLE IF NOT EXISTS run_events(
+  id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  source TEXT NOT NULL, seq INTEGER NOT NULL, at TEXT NOT NULL, kind TEXT NOT NULL,
+  agent TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '', UNIQUE(run_id, source, seq));
+CREATE INDEX IF NOT EXISTS run_events_run ON run_events(run_id, id);
+CREATE TABLE IF NOT EXISTS run_controls(
+  id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  requested_by TEXT NOT NULL, at TEXT NOT NULL, kind TEXT NOT NULL, agent TEXT NOT NULL DEFAULT '',
+  text TEXT NOT NULL DEFAULT '', key TEXT NOT NULL DEFAULT '', screen_sha TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending', result TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS run_controls_run ON run_controls(run_id, status, id);
+CREATE TABLE IF NOT EXISTS run_notices(
+  id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  notice_key TEXT NOT NULL, created_at TEXT NOT NULL, payload TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt REAL NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '', delivered_at TEXT,
+  UNIQUE(run_id, notice_key));
 CREATE TABLE IF NOT EXISTS tg_notes(
   chat TEXT NOT NULL, msg INTEGER NOT NULL, run_id INTEGER NOT NULL, at TEXT NOT NULL, PRIMARY KEY(chat, msg));
 """
@@ -389,6 +453,115 @@ def pct(value):
     return (f"{value:.1f}".rstrip("0").rstrip(".") if value is not None else "?").replace(".", ",") + "%"
 
 
+def v_usage(raw):
+    """Validate the public subscription snapshot; never accept arbitrary auth data."""
+    def fail():
+        raise ApiError(400, "usage: invalid subscription snapshot")
+
+    def obj(value, allowed, required=()):
+        if not isinstance(value, dict) or set(value) - set(allowed) or set(required) - set(value):
+            fail()
+
+    def text(value, limit=1000):
+        if value is not None and (not isinstance(value, str) or len(value) > limit):
+            fail()
+
+    def numeric(value, maximum=10**18):
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))
+                                  or not 0 <= value <= maximum):
+            fail()
+
+    def timestamp(value):
+        text(value, 60)
+        if value is not None:
+            try:
+                parsed = dt.datetime.fromisoformat(value.replace('Z', '+00:00'))
+                if parsed.tzinfo is None:
+                    fail()
+                return parsed
+            except (ValueError, TypeError):
+                fail()
+
+    def metric(value):
+        if value is None:
+            return
+        obj(value, ('value', 'unit', 'basis'), ('value', 'unit', 'basis'))
+        if value['unit'] not in ('percent', 'ratio') or value['basis'] not in ('source', 'derived'):
+            fail()
+        if value['value'] is None:
+            fail()
+        numeric(value['value'], 1 if value['unit'] == 'ratio' else 100)
+
+    obj(raw, ('version', 'providers', 'collecting', 'attempted_at', 'auto_seconds',
+              'manual_seconds', 'stale_seconds', 'task_usage_note'), ('version', 'providers'))
+    if type(raw['version']) is not int or raw['version'] != 1:
+        fail()
+    if 'collecting' in raw and type(raw['collecting']) is not bool:
+        fail()
+    for key in ('auto_seconds', 'manual_seconds', 'stale_seconds'):
+        numeric(raw.get(key), 86400)
+    timestamp(raw.get('attempted_at'))
+    text(raw.get('task_usage_note'))
+    providers = raw['providers']
+    if not isinstance(providers, list) or len(providers) > 7:
+        fail()
+    seen = set()
+    for item in providers:
+        obj(item, ('provider', 'account_label', 'model', 'effort', 'metadata_source', 'status',
+                   'stale', 'fetched_at', 'source_at', 'attempted_at', 'source_kind', 'source_detail',
+                   'error', 'note', 'windows', 'credits', 'session_usage'),
+            ('provider', 'status', 'windows'))
+        provider = item['provider']
+        if not isinstance(provider, str) or provider not in ('codex', 'kimi', 'qwen', 'factory', 'claude', 'google', 'zai') or provider in seen:
+            fail()
+        seen.add(provider)
+        if item['status'] not in ('ok', 'stale', 'error', 'exhausted', 'unavailable', 'unsupported'):
+            fail()
+        if 'stale' in item and type(item['stale']) is not bool:
+            fail()
+        for key in ('fetched_at', 'source_at', 'attempted_at'):
+            timestamp(item.get(key))
+        for key in ('account_label', 'model', 'effort', 'metadata_source', 'source_kind', 'source_detail', 'error', 'note'):
+            text(item.get(key))
+        windows = item['windows']
+        if not isinstance(windows, list) or len(windows) > 40:
+            fail()
+        for window in windows:
+            obj(window, ('id', 'label', 'window_minutes', 'raw_presence', 'used', 'remaining', 'reset_at', 'reset_text', 'reset_range'), ('id', 'label'))
+            for key in ('id', 'label', 'raw_presence'):
+                text(window.get(key), 200)
+            numeric(window.get('window_minutes'), 10**7)
+            metric(window.get('used'))
+            metric(window.get('remaining'))
+            timestamp(window.get('reset_at'))
+            text(window.get('reset_text'), 200)
+            span = window.get('reset_range')
+            if span is not None:
+                obj(span, ('earliest', 'latest'), ('earliest', 'latest'))
+                earliest, latest = timestamp(span['earliest']), timestamp(span['latest'])
+                if earliest is None or latest is None or earliest > latest:
+                    fail()
+        credits = item.get('credits')
+        if credits is not None:
+            if not isinstance(credits, list) or len(credits) > 20:
+                fail()
+            for credit in credits:
+                obj(credit, ('label', 'unit', 'balance', 'has_credits', 'unlimited'))
+                text(credit.get('label'), 200)
+                if credit.get('unit') != 'credits':
+                    fail()
+                numeric(credit.get('balance'))
+                for key in ('has_credits', 'unlimited'):
+                    if credit.get(key) is not None and type(credit[key]) is not bool:
+                        fail()
+        session = item.get('session_usage')
+        if session is not None:
+            obj(session, ('input_tokens', 'output_tokens', 'cached_input_tokens', 'total_tokens'))
+            for value in session.values():
+                numeric(value)
+    return raw
+
+
 def v_int(value, field):
     if isinstance(value, bool) or not isinstance(value, int):
         raise ApiError(400, f"{field}: нужно целое число")
@@ -452,13 +625,23 @@ def steps_from_notes(notes):
 class DB:
     def __init__(self, path):
         self.path = path
+        self.handoffs_enabled = os.environ.get('PULT_HANDOFFS') == '1'
+        self.handoff_budget_callback = None
+        self.duty_policy = duty_runner.load_policy()
         self.lock = threading.RLock()
         self.conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self.conn.row_factory = sqlite3.Row
         for pragma in ("foreign_keys=ON", "journal_mode=WAL", "synchronous=NORMAL", "busy_timeout=5000"):
             self.conn.execute("PRAGMA " + pragma)
-        self.conn.executescript(SCHEMA)
+        self.conn.executescript(SCHEMA + handoff.SCHEMA + duty_runner.SCHEMA)
         self.migrate()
+
+    def transfers(self):
+        return handoff.Transfers(self, ApiError, RUN_ACTIVE, now_iso,
+                                 budget_callback=self.handoff_budget_callback)
+
+    def duty(self):
+        return duty_runner.Duty(self, ApiError, now_iso)
 
     def migrate(self):
         ver = int(self.q1("SELECT v FROM meta WHERE k = 'schema'")[0])
@@ -1158,17 +1341,251 @@ class DB:
         return r
 
     def runs_of(self, c, task_id, limit=10):
-        return [self.run_dict(r) for r in c.execute("SELECT * FROM runs WHERE task_id = ? ORDER BY id DESC LIMIT ?",
-                                                    (task_id, limit))]
+        out = []
+        for r in c.execute("SELECT * FROM runs WHERE task_id = ? ORDER BY id DESC LIMIT ?", (task_id, limit)):
+            d = self.run_dict(r)
+            snap = c.execute("SELECT snapshot FROM run_orchestra WHERE run_id = ?", (r["id"],)).fetchone()
+            if snap:
+                d["orchestra"] = {k: v for k, v in json.loads(snap[0]).items() if k in ("phase", "reeves_run")}
+            out.append(d)
+        return out
 
     @staticmethod
-    def runner_info(c, actor_id):
+    def runner_info(c, actor_id, include_registry=False):
         r = c.execute("SELECT v FROM meta WHERE k = ?", ("runner:" + actor_id,)).fetchone()
         if not r:
             return None
         info = json.loads(r["v"])
+        if not include_registry:
+            info.pop('participants', None)
         info["online"] = time.time() - info.get("ts", 0) < RUNNER_ONLINE_SEC
         return info
+
+    def _control_identity(self, c, actor, *, handoff_scope=False):
+        if actor.get("kind") == "person":
+            return actor
+        delegate = c.execute("SELECT v FROM meta WHERE k=?", ("control-delegate:" + actor["id"],)).fetchone()
+        if not delegate:
+            raise ApiError(403, "управление от имени владельца не делегировано этой модели")
+        owner = c.execute("SELECT * FROM actors WHERE id=? AND kind='person' AND active=1",
+                          (actor.get("owner"),)).fetchone()
+        grant = json.loads(delegate["v"])
+        if not owner or grant.get("owner") != owner["id"]:
+            raise ApiError(403, "делегирование владельца больше не действует")
+        if not handoff_scope and not grant.get('legacy_control', True):
+            raise ApiError(403, 'Модели выдано только право передачи в пределах назначенной карточки.')
+        return dict(owner, via="delegate:" + actor["id"])
+
+    def control_delegate(self, actor, body):
+        with self.tx() as c:
+            if actor.get("kind") != "person":
+                raise ApiError(403, "делегирование выдаёт лично владелец Пульта")
+            self.need_owner(c, actor, "делегировать управление")
+            ident = v_text(body.get("actor"), "actor", 100, required=True)
+            model = c.execute("SELECT * FROM actors WHERE id=? AND kind='model' AND active=1", (ident,)).fetchone()
+            if not model or model["owner_id"] != actor["id"]:
+                raise ApiError(403, "можно делегировать только своей активной модели")
+            if not isinstance(body.get("enabled"), bool):
+                raise ApiError(400, "enabled должен быть true или false")
+            scopes = body.get('handoffs', {})
+            if not isinstance(scopes, dict) or len(scopes) > 100:
+                raise ApiError(400, 'handoffs — карта карточек и разрешённых операций передачи.')
+            tasks = {}
+            for key, kinds in scopes.items():
+                if (not isinstance(kinds, list) or not kinds or len(kinds) > 3 or
+                        any(kind not in ('delegate', 'handoff', 'leader') for kind in kinds)):
+                    raise ApiError(400, 'Поддерживаются операции delegate, handoff и leader.')
+                task = self.task_row(c, key)
+                self._need_edit(c, self.access(c, actor['id']), task['project_id'], task['key'])
+                self._need_edit(c, self.access(c, ident), task['project_id'], task['key'])
+                tasks[task['key']] = sorted(set(kinds))
+            legacy = body.get('legacy_control', not bool(tasks))
+            if type(legacy) is not bool:
+                raise ApiError(400, 'legacy_control должен быть true или false.')
+            c.execute("DELETE FROM meta WHERE k=?", ("control-delegate:" + ident,))
+            if body["enabled"]:
+                c.execute("INSERT INTO meta(k,v) VALUES (?,?)", ("control-delegate:" + ident,
+                          json.dumps({"owner": actor["id"], "at": now_iso(), "handoffs": tasks,
+                                      "legacy_control": legacy})))
+            self._journal(c, actor, actor.get("via"), "control", text="Делегирование управления: " + ident +
+                          (" включено" if body["enabled"] else " выключено"))
+            self.bump(c)
+            return {"actor": ident, "enabled": body["enabled"]}
+
+    def owner_card_rights(self, actor, key, body=None):
+        with self.tx() as c:
+            if actor.get("kind") != "person":
+                raise ApiError(403, "Права по карточке меняет человек-владелец.")
+            self.need_owner(c, actor, "Менять права по карточке")
+            task = self.task_row(c, key)
+            self._need_edit(c, self.access(c, actor["id"]), task["project_id"], task["key"])
+            models = {}
+            for row in c.execute(
+                "SELECT a.id,a.name,m.v FROM actors a LEFT JOIN meta m ON m.k='control-delegate:' || a.id "
+                "WHERE a.kind='model' AND a.active=1 AND a.owner_id=? ORDER BY a.name,a.id", (actor["id"],)
+            ).fetchall():
+                grant = json.loads(row["v"]) if row["v"] else {}
+                if grant.get("owner") != actor["id"]:
+                    grant = {}
+                allowed = self.access(c, row["id"]).get(task["project_id"], 0) >= 2
+                if allowed or task["key"] in grant.get("handoffs", {}):
+                    models[row["id"]] = (row["name"], grant, allowed)
+            if body is not None:
+                if set(body) != {"actor", "version", "add", "remove"}:
+                    raise ApiError(400, "Нужны модель, версия карточки и операции выдачи и отзыва.")
+                ident = v_text(body["actor"], "actor", 100, required=True)
+                if ident not in models:
+                    raise ApiError(403, "У модели нет доступа к этой карточке.")
+                if type(body["version"]) is not int or body["version"] != task["version"]:
+                    raise ApiError(409, "Карточка изменилась. Откройте её заново.")
+                add, remove = body["add"], body["remove"]
+                if any(not isinstance(ops, list) or len(ops) > 3 or
+                       any(op not in ("delegate", "handoff", "leader") for op in ops)
+                       for ops in (add, remove)) or set(add) & set(remove):
+                    raise ApiError(400, "Выберите разные операции из delegate, handoff и leader.")
+                name, grant, allowed = models[ident]
+                if add and not allowed:
+                    raise ApiError(403, "У модели нет права править проект карточки.")
+                current = grant.get("handoffs", {})
+                before = set(current.get(task["key"], ()))
+                after = (before | set(add)) - set(remove)
+                if before != after:
+                    scopes = dict(current)
+                    if after:
+                        scopes[task["key"]] = sorted(after)
+                    else:
+                        scopes.pop(task["key"], None)
+                    if len(scopes) > 100:
+                        raise ApiError(400, "У модели уже есть права на 100 карточек.")
+                    legacy = grant.get("legacy_control", bool(grant))
+                    grant = {**grant, "owner": actor["id"], "handoffs": scopes,
+                             "legacy_control": legacy, "at": now_iso()}
+                    mark = "control-delegate:" + ident
+                    if scopes or legacy:
+                        c.execute("INSERT OR REPLACE INTO meta(k,v) VALUES (?,?)", (mark, json.dumps(grant)))
+                    else:
+                        c.execute("DELETE FROM meta WHERE k=?", (mark,))
+                    models[ident] = (name, grant, allowed)
+                    self._journal(c, actor, actor.get("via"), "control", task=task,
+                                  changes=[f"Права {ident}: {', '.join(sorted(after)) or 'отозваны'}"])
+                    self.bump(c)
+            return {"task": task["key"], "version": task["version"],
+                    "models": [{"id": ident, "name": name, "can_add": allowed,
+                                "legacy_control": grant.get("legacy_control", bool(grant)),
+                                "operations": grant.get("handoffs", {}).get(task["key"], [])}
+                               for ident, (name, grant, allowed) in models.items()]}
+
+    def control_center(self, actor):
+        with self.lock:
+            c = self.conn
+            access = self.access(c, actor["id"])
+            try:
+                principal = self._control_identity(c, actor)
+            except ApiError:
+                principal = None
+            output, recent = [], 0
+            for r in c.execute("SELECT r.*, t.title, t.project_id FROM runs r JOIN tasks t ON t.id=r.task_id "
+                               "ORDER BY r.id DESC"):
+                if not access.get(r["project_id"]):
+                    continue
+                active = r["status"] in RUN_ACTIVE
+                if not active and r["status"] != "asked":
+                    recent += 1
+                    if recent > 100:
+                        continue
+                ex = c.execute("SELECT * FROM actors WHERE id=?", (r["executor"],)).fetchone()
+                runner = self.runner_info(c, r["executor"]) or {}
+                snap = c.execute("SELECT updated_at,snapshot FROM run_orchestra WHERE run_id=?", (r["id"],)).fetchone()
+                snapshot = json.loads(snap["snapshot"]) if snap else {}
+                busy = self._active_run(c, r["task_id"])
+                can = bool(principal and ex and ex["active"] and access.get(r["project_id"], 0) >= 2
+                           and ex["owner_id"] == principal["id"])
+                is_orchestra = bool(snap or runner.get("engine") == "orchestra")
+                actions = []
+                if can:
+                    if active:
+                        actions.append("stop")
+                        if snap and r["status"] in ("started", "working", "blocked"):
+                            actions += ["message", "checkpoint", "pause", "resume"]
+                    elif not busy:
+                        actions.append("continue")
+                d = {k: r[k] for k in ("id", "status", "created_at", "updated_at", "model", "effort",
+                      "question", "reason", "stop_requested", "resume_of")}
+                last_control = c.execute("SELECT id,kind,status,result,at FROM run_controls WHERE run_id=? "
+                                         "ORDER BY id DESC LIMIT 1", (r["id"],)).fetchone()
+                d.update(task=r["task_key"], title=r["title"], executor=r["executor"],
+                         profile_sources=self.run_profile_sources(c, r['id']),
+                         executor_name=ex["name"] if ex else r["executor"], actions=actions,
+                         runner={k: runner.get(k) for k in ("online", "seen", "host", "engine", "busy")},
+                         phase=snapshot.get("phase") if active else RUN_RU.get(r["status"], r["status"]),
+                         snapshot_at=snap["updated_at"] if snap else None,
+                         last_control=dict(last_control) if last_control else None,
+                         orchestra=is_orchestra, active_task_run=busy["id"] if busy else None,
+                         summary=str(snapshot.get("summary") or "")[:1200])
+                if active and snap:
+                    d["monitor"] = control_monitor(snapshot, snap["updated_at"], time.time())
+                    d["leader_control"] = self.owner_leader_controls(c, actor, r, snapshot)
+                output.append(d)
+            return {"runs": output, "participants": self.participant_observations(c, actor),
+                    "handoffs": self.transfers().list(c, actor),
+                    "leader_changes": self.transfers().leader_list(c, actor), "updated_at": now_iso(),
+                    "pc_required": True, "recent_limit": 100, "delegated": bool(principal and actor.get("kind") == "model")}
+
+    def participant_observations(self, c, actor):
+        """Owner-only observations narrowed by BOTH current caller/executor ACLs."""
+        owner_id = actor['id'] if actor['kind'] == 'person' else actor.get('owner')
+        caller_access = self.access(c, actor['id'])
+        output = []
+        for executor in c.execute("SELECT * FROM actors WHERE kind='model' AND active=1 AND owner_id=?", (owner_id,)):
+            info = self.runner_info(c, executor['id'], include_registry=True) or {}
+            raw = info.get('participants')
+            if raw is None:
+                continue
+            try:
+                projection = participant_registry.validate_public(raw)
+            except ValueError:
+                continue
+            executor_access = self.access(c, executor['id'])
+            allowed = {p for p, level in caller_access.items() if level and executor_access.get(p)}
+            items = []
+            for item in projection['participants']:
+                projects = allowed if '*' in item['projects'] else allowed.intersection(item['projects'])
+                if not projects:
+                    continue
+                item['projects'] = sorted(projects)
+                for proof in item['components'].values():
+                    if proof['status'] == 'reported_verified' and (proof['valid_until'] is None or proof['valid_until'] <= time.time()):
+                        proof['status'] = 'stale'
+                items.append(item)
+            if items:
+                output.append({'executor': executor['id'], 'executor_name': executor['name'],
+                               'host': info.get('host'), 'online': info.get('online', False), 'seen': info.get('seen'),
+                               'observed_at': projection['observed_at'], 'participants': items})
+        return output
+
+    def control_action(self, actor, run_id, body):
+        # Keep the caller's project scope even when an explicitly delegated model
+        # acts for its person owner. Existing methods recheck owner/active state.
+        with self.lock:
+            c = self.conn
+            r = self._orchestra_run(c, actor, run_id, write=True)
+            principal = self._control_identity(c, actor)
+            action = body.get("action")
+            if action == "continue":
+                return self.reply_run(principal, r["id"], body)
+            if action == "stop":
+                return self.stop_run(principal, r["id"])
+            if action in ("message", "checkpoint", "pause", "resume"):
+                return self.orchestra_control(principal, r["id"], dict(body, kind=action))
+            raise ApiError(400, "неизвестное действие управления")
+
+    def control_start(self, actor, key, body):
+        with self.lock:
+            c = self.conn
+            task = self.task_row(c, key)
+            self._need_edit(c, self.access(c, actor["id"]), task["project_id"], task["key"])
+            principal = self._control_identity(c, actor)
+            return self.create_run(principal, key, body)
 
     def _active_run(self, c, task_id):
         return c.execute(f"SELECT * FROM runs WHERE task_id = ? AND status IN ({', '.join('?' * len(RUN_ACTIVE))})",
@@ -1192,7 +1609,7 @@ class DB:
         return {k: v_num(body.get(k, s[k]), RUN_LIMITS[k][0], RUN_LIMITS[k][2], RUN_LIMITS[k][3],
                          integer=k == "minutes") for k in ("budget", "minutes")}, s["ceiling"]
 
-    def _insert_run(self, c, row, ex, actor, model, effort, message, limits, ceiling, resume=None):
+    def _insert_run(self, c, row, ex, actor, model, effort, message, limits, ceiling, resume=None, profile_sources=None):
         stamp = now_iso()
         c.execute("INSERT INTO runs(task_id, task_key, executor, requested_by, created_at, updated_at, status, model, "
                   "effort, message, budget, minutes, ceiling, resume_of, session) "
@@ -1200,7 +1617,10 @@ class DB:
                   (row["id"], row["key"], ex["id"], actor["id"], stamp, stamp, model, effort, message,
                    limits["budget"], limits["minutes"], ceiling, resume["id"] if resume else None,
                    resume["session"] if resume else ""))
-        return self._run_row(c, c.execute("SELECT last_insert_rowid()").fetchone()[0])
+        run_id = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+        if profile_sources:
+            c.execute("INSERT OR REPLACE INTO meta(k,v) VALUES (?,?)", ('run-profile:' + str(run_id), json.dumps(profile_sources)))
+        return self._run_row(c, run_id)
 
     def create_run(self, actor, key, body):
         """«Выполнить»: карточку держит выбранная модель, статус «В работе», заявка ждёт исполнителя."""
@@ -1208,10 +1628,13 @@ class DB:
         with self.tx() as c:
             row = self.task_row(c, key)
             ex = self._executor(c, actor, body.get("executor"))
+            self.transfers().check_reserved(c, row['id'])
             busy = self._active_run(c, row["id"])
             if busy:
                 raise ApiError(409, f"у {row['key']} уже есть сессия ИИ: {RUN_RU[busy['status']]}")
             limits, ceiling = self._limits(c, body)
+            duty_host = self.duty().assignment(c, actor, ex, row, limits, body)
+            orchestral = (self.runner_info(c, ex["id"]) or {}).get("engine") == "orchestra"
             card = {"project_id": row["project_id"],
                     "ai_model": v_ai(body["model"], "Модель ИИ") if "model" in body else row["ai_model"],
                     "ai_effort": v_ai(body["effort"], "Усилие ИИ") if "effort" in body else row["ai_effort"]}
@@ -1221,11 +1644,14 @@ class DB:
             if row["prompt"]:
                 patch["prompt"] = ""  # поручение уходит в заявку: ручная сессия не возьмёт его второй раз
             line = (f"Передано в работу: {ex['name']} · {ai['model'] or 'модель по умолчанию'} · "
-                    f"усилие {ai['effort'] or 'по умолчанию'} · бюджет {pct(limits['budget'])} недели · "
+                    f"усилие {ai['effort'] or 'по умолчанию'} · "
+                    + ("заданный бюджет " if orchestral else "бюджет ") + f"{pct(limits['budget'])} недели · " +
                     f"{limits['minutes']} мин")
             self._update_in_tx(c, actor, row, patch, extra=[line])
             row = self.task_row(c, row["key"])
-            run = self._insert_run(c, row, ex, actor, ai["model"], ai["effort"], message, limits, ceiling)
+            profile_sources = {k: 'request' if body.get(k) else ai.get(k + '_from') or 'registry' for k in ('model', 'effort')}
+            run = self._insert_run(c, row, ex, actor, ai["model"], ai["effort"], message, limits, ceiling, profile_sources=profile_sources)
+            self.duty().bind(c, run, row, duty_host)
             self.bump(c)
             return {"task": self.task_out(c, row), "run": self.run_dict(run)}
 
@@ -1238,20 +1664,32 @@ class DB:
             row = c.execute("SELECT * FROM tasks WHERE id = ?", (prev["task_id"],)).fetchone()
             if not row:
                 raise ApiError(404, f"задачи {prev['task_key']} больше нет")
+            self.transfers().check_reserved(c, row['id'])
+            if row["holder"] != prev["executor"] and c.execute(
+                    "SELECT 1 FROM actors WHERE id = ? AND kind = 'model' AND active = 1", (row["holder"],)).fetchone():
+                raise ApiError(409, "исполнитель карточки изменён: нажмите «Выполнить», чтобы передать поручение "
+                                    "новому исполнителю; старая сессия остаётся у прежней модели")
             busy = self._active_run(c, row["id"])
             if busy:
                 raise ApiError(409, f"у {row['key']} сессия ещё {RUN_RU[busy['status']]}"
                                     + (": ответить можно на том компьютере или остановить её"
                                        if busy["status"] == "blocked" else ""))
+            if ex['id'] == duty_runner.ACTOR:
+                body = {'minutes': prev['minutes'], 'budget': prev['budget'], **body}
             limits, ceiling = self._limits(c, body)
-            resume = prev if prev["session"] else None
+            duty_host = self.duty().assignment(c, actor, ex, row, limits, body, previous=prev)
+            orchestral = (self.runner_info(c, ex["id"]) or {}).get("engine") == "orchestra"
+            resume = prev if prev["session"] or c.execute(
+                "SELECT 1 FROM run_orchestra WHERE run_id=?", (prev["id"],)).fetchone() else None
             line = ("Ответ в сессию ИИ — продолжить ту же сессию" if resume else "Передано в работу заново") + \
-                   f" · бюджет {pct(limits['budget'])} недели · {limits['minutes']} мин"
+                   (" · заданный бюджет " if orchestral else " · бюджет ") + f"{pct(limits['budget'])} недели" + \
+                   f" · {limits['minutes']} мин"
             self._update_in_tx(c, actor, row, {"holder": ex["id"], "status": "doing", "comment": message},
                                extra=[line])
             row = self.task_row(c, row["key"])
             run = self._insert_run(c, row, ex, actor, prev["model"], prev["effort"], message, limits, ceiling,
-                                   resume=resume)
+                                   resume=resume, profile_sources=self.run_profile_sources(c, prev['id']))
+            self.duty().bind(c, run, row, duty_host)
             self.bump(c)
             return {"task": self.task_out(c, row), "run": self.run_dict(run)}
 
@@ -1284,19 +1722,44 @@ class DB:
                       "JOIN projects p ON p.id = t.project_id JOIN areas a ON a.id = p.area_id WHERE t.id = ?",
                       (r["task_id"],)).fetchone()
         d = self.run_dict(r)
+        d['profile_sources'] = self.run_profile_sources(c, r['id'])
+        transfers = self.transfers()
+        material = transfers.material_for_run(c, r['id']) if transfers.runner_access(c, r) else None
+        if material:
+            d['handoff'] = material
         d.update(title=t["title"] if t else "", project=t["project_id"] if t else "", project_name=t["pname"] if t else "",
                  project_path=t["path"] if t else "", area_name=t["aname"] if t else "",
                  requester=self._actor_name(c, r["requested_by"]))
         return d
 
+    @staticmethod
+    def run_profile_sources(c, run_id):
+        item = c.execute('SELECT v FROM meta WHERE k=?', ('run-profile:' + str(run_id),)).fetchone()
+        return json.loads(item['v']) if item else {'model': 'legacy_request', 'effort': 'legacy_request'}
+
     def runner_poll(self, actor, body, beat=True):
         """Исполнитель спрашивает заявки своей модели; заодно — его отметка «в сети» и расход недели."""
         if actor.get("kind") != "model":
             raise ApiError(403, "заявки забирает исполнитель с ключом модели")
+        if actor["id"] == duty_runner.ACTOR or 'duty' in body:
+            return self.duty().poll(actor, body)
         with self.tx() as c:
+            usage_reply = global_usage.UsageStore(self, v_usage, ApiError).poll(c, actor, body) if beat else {}
             if beat:
                 info = {"ts": time.time(), "seen": now_iso(), "host": v_text(body.get("host"), "host", 80),
                         "version": v_text(body.get("version"), "version", 40), "busy": bool(body.get("busy"))}
+                for k in ("engine", "default_model", "default_effort"):
+                    if k in body:
+                        info[k] = v_text(body[k], k, 80)
+                if type(body.get('handoff_protocol')) is int and body['handoff_protocol'] == handoff.PROTOCOL:
+                    info['handoff_protocol'] = handoff.PROTOCOL
+                if type(body.get("leader_owner_protocol")) is int and body["leader_owner_protocol"] == 1:
+                    info["leader_owner_protocol"] = 1
+                if 'participants' in body:
+                    try:
+                        info['participants'] = participant_registry.validate_public(body['participants'])
+                    except (ValueError, TypeError, KeyError):
+                        raise ApiError(400, 'participants: invalid public registry projection') from None
                 for k in ("week", "five"):
                     if isinstance(body.get(k), (int, float)) and not isinstance(body.get(k), bool):
                         info[k] = round(float(body[k]), 2)
@@ -1304,74 +1767,347 @@ class DB:
                     if isinstance(body.get(k), (int, float)) and not isinstance(body.get(k), bool):
                         info[k] = int(body[k])
                 c.execute("INSERT OR REPLACE INTO meta(k, v) VALUES (?, ?)", ("runner:" + actor["id"], json.dumps(info)))
-            stop = [r["id"] for r in c.execute("SELECT id FROM runs WHERE executor = ? AND stop_requested = 1 AND "
-                                               "status IN ('started', 'working', 'blocked')", (actor["id"],))]
+            transfers = self.transfers()
+            active = c.execute("SELECT * FROM runs WHERE executor = ? AND status IN ('started', 'working', 'blocked') "
+                               "ORDER BY id", (actor["id"],)).fetchall()
+            stop = [r["id"] for r in active if r["stop_requested"] or not transfers.runner_access(c, r)]
             # первый опрос после запуска исполнителя: его незавершённые сессии — подхватить или закрыть
-            mine = [self._run_for_runner(c, r) for r in c.execute(
-                "SELECT * FROM runs WHERE executor = ? AND status IN ('started', 'working', 'blocked') ORDER BY id",
-                (actor["id"],))] if body.get("hello") else []
+            mine = [self._run_for_runner(c, r) for r in active] if body.get("hello") else []
             run = None
             if not body.get("busy") and not mine:
-                r = c.execute("SELECT * FROM runs WHERE executor = ? AND status = 'queued' ORDER BY id LIMIT 1",
-                              (actor["id"],)).fetchone()
+                queued = c.execute("SELECT * FROM runs WHERE executor = ? AND status = 'queued' ORDER BY id",
+                                   (actor["id"],)).fetchall()
+                r = next((r for r in queued if self.transfers().claimable(c, r, body)), None)
                 if r:
                     stamp = now_iso()
                     c.execute("UPDATE runs SET status = 'started', started_at = ?, updated_at = ? WHERE id = ?",
                               (stamp, stamp, r["id"]))
                     run = self._run_for_runner(c, self._run_row(c, r["id"]))
                     self.bump(c)
-        return {"run": run, "stop": stop, "mine": mine}
+            if not beat and body.get('usage_enabled') is True:
+                # A long-poll only reads its durable request; it never republishes
+                # an observation with a new received_at or replays a collection.
+                store = global_usage.UsageStore(self, v_usage, ApiError)
+                context = store.get(c, 'usage-binding:' + actor['id'])
+                if context:
+                    ident = global_usage.digest([actor['id'], body.get('host'), context['binding']])
+                    rec = store.get(c, 'usage-source:' + ident)
+                    if rec and rec.get('request') and rec['request']['status'] not in global_usage.TERMINAL:
+                        usage_reply['usage_request'] = rec['request']
+            compatible = body.get('handoff_protocol') == handoff.PROTOCOL
+            offers = self.transfers().offers(c, actor, body.get('host')) if compatible else []
+            source_offers = self.transfers().source_offers(c, actor, body.get('host')) if compatible else []
+        return {"run": run, "stop": stop, "mine": mine, "handoff_offers": offers,
+                "handoff_source_offers": source_offers, **usage_reply}
 
     def run_report(self, actor, run_id, body):
         """Отчёт исполнителя о сессии: состояние, вопрос, итог, расход недели."""
         if actor.get("kind") != "model":
             raise ApiError(403, "отчитывается исполнитель с ключом модели")
+        if actor["id"] == duty_runner.ACTOR or {'lease_id', 'operation_id', 'checkpoint_sha256'} & body.keys():
+            receipt, event = self.duty().report(actor, run_id, body)
+        else:
+            with self.tx() as c:
+                receipt, event = self._run_report_in_tx(c, actor, run_id, body)
+        if event and self.notify:
+            self.notify(event)
+        return receipt
+
+    def _run_report_in_tx(self, c, actor, run_id, body):
         status = body.get("status")
         if status is not None and status not in ("working", "blocked", "asked", "done", "failed", "stopped"):
             raise ApiError(400, "status: working, blocked, asked, done, failed или stopped")
         event = None
+        r = self._run_row(c, run_id)
+        if r["executor"] != actor["id"]:
+            raise ApiError(404, f"нет сессии {run_id}")
+        if r["status"] not in ("started", "working", "blocked"):
+            return {"ok": False, "status": r["status"], "stop": False}, None
+        sets = {}
+        for k in ("session", "bg", "folder"):
+            if k in body:
+                sets[k] = v_text(body[k], k, 300)
+        for k in ("week_start", "week_now"):
+            if body.get(k) is not None:
+                sets[k] = v_num(body[k], k, 0, 100)
+        for k, n in (("question", 2000), ("result", 4000), ("reason", 500)):
+            if k in body:
+                sets[k] = v_text(body[k], k, n)
+        moved = bool(status) and status != r["status"]
+        if status:
+            sets["status"] = status
+        if status in ("asked", "done", "failed", "stopped"):
+            sets.update(finished_at=now_iso(), stop_requested=0)
+            self.transfers().finish_group(c, r['id'])
+            if self.handoffs_enabled and 'writer_release' in body:
+                info = self.runner_info(c, actor['id']) or {}
+                snapshot = c.execute('SELECT snapshot FROM run_orchestra WHERE run_id=?', (r['id'],)).fetchone()
+                proof = body['writer_release']
+                saved = json.loads(snapshot['snapshot']) if snapshot else {}
+                if (not isinstance(proof, dict) or info.get('handoff_protocol') != handoff.PROTOCOL or not snapshot or
+                        not proof.get('host') or info.get('host') != proof['host'] or
+                        (saved.get('decision_sha') or None) != proof.get('decision_sha') or
+                        any(item.get('ended') is not True for item in saved.get('agents', []))):
+                    raise ApiError(409, 'Нет подтверждения остановки процессов исходного runner.')
+                self.transfers().record_release(c, r, proof)
+        sets["updated_at"] = now_iso()
+        c.execute(f"UPDATE runs SET {', '.join(k + ' = ?' for k in sets)} WHERE id = ?", (*sets.values(), r["id"]))
+        r = self._run_row(c, r["id"])
+        if moved and status != "working":
+            task = c.execute("SELECT * FROM tasks WHERE id = ?", (r["task_id"],)).fetchone()
+            d = self.run_dict(r)
+            line = f"Сессия ИИ: {RUN_RU[status]}" + (f" — {r['reason']}" if r["reason"] else "")
+            line += f" · {minutes_between(r['started_at'], r['finished_at'] or now_iso())} мин"
+            if d["spent"] is not None:
+                line += f" · {pct(d['spent'])} недели"
+            if task:
+                self._journal(c, actor, actor.get("via"), "run", task=task, text=r["question"] or r["result"],
+                              changes=[line])
+            event = {"run": d, "title": task["title"] if task else "", "line": line,
+                     "executor": self._actor_name(c, r["executor"])}
+            self._queue_run_notice(c, event, 'state:'+status)
+        if moved or "question" in sets or "result" in sets:
+            self.bump(c)
+        stop = bool(r["stop_requested"])
+        return {"ok": True, "status": r["status"], "stop": stop}, event
+
+    @staticmethod
+    def _queue_run_notice(c, event, key):
+        """The result and its notification commit together; retries cannot add copies."""
+        c.execute("INSERT OR IGNORE INTO run_notices(run_id, notice_key, created_at, payload) VALUES (?, ?, ?, ?)",
+                  (event['run']['id'], key, now_iso(), json.dumps(event, ensure_ascii=False)))
+
+    def pending_run_notice(self):
+        row = self.q1("SELECT * FROM run_notices WHERE status != 'sent' AND next_attempt <= ? ORDER BY id LIMIT 1",
+                      (time.time(),))
+        return dict(row) if row else None
+
+    def finish_run_notice(self, ident, *, chat=None, message=None, error=''):
         with self.tx() as c:
-            r = self._run_row(c, run_id)
-            if r["executor"] != actor["id"]:
-                raise ApiError(404, f"нет сессии {run_id}")
+            row = c.execute('SELECT * FROM run_notices WHERE id = ?', (ident,)).fetchone()
+            if not row or row['status'] == 'sent':
+                return
+            attempts = row['attempts']+1
+            if message is not None:
+                c.execute("UPDATE run_notices SET status='sent', attempts=?, delivered_at=?, last_error='' WHERE id=?",
+                          (attempts, now_iso(), ident))
+                c.execute('INSERT OR REPLACE INTO tg_notes VALUES (?, ?, ?, ?)',
+                          (str(chat), int(message), row['run_id'], now_iso()))
+            else:
+                c.execute("UPDATE run_notices SET status='retry', attempts=?, next_attempt=?, last_error=? WHERE id=?",
+                          (attempts, time.time()+min(300, 5*2**min(attempts-1, 6)), error[:300], ident))
+            self.bump(c)
+
+    @staticmethod
+    def run_notices(c, run_id):
+        return [dict(x) for x in c.execute(
+            'SELECT id, notice_key, created_at, status, attempts, last_error, delivered_at '
+            'FROM run_notices WHERE run_id=? ORDER BY id DESC LIMIT 20', (run_id,))]
+
+    # ----- наблюдение и управление оркестром; доступ тот же, что у карточки -----
+
+    def _orchestra_run(self, c, actor, run_id, write=False):
+        r = self._run_row(c, run_id)
+        t = c.execute("SELECT * FROM tasks WHERE id = ?", (r["task_id"],)).fetchone()
+        if not t or not self.access(c, actor["id"]).get(t["project_id"]):
+            raise ApiError(404, "нет запуска оркестра")
+        if write:
+            self._need_edit(c, self.access(c, actor["id"]), t["project_id"], t["key"])
+        return r
+
+    def owner_leader_controls(self, c, actor, run, snap):
+        if (not self.handoffs_enabled or actor["kind"] != "person" or not self.is_owner(c, actor["id"])
+                or run["requested_by"] != actor["id"] or run["stop_requested"]
+                or run["status"] not in ("started", "working", "blocked")):
+            return None
+        info = self.runner_info(c, run["executor"]) or {}
+        if info.get("leader_owner_protocol") != 1 or not info.get("online"):
+            return None
+        transfers = self.transfers()
+        task = transfers.task(c, run["task_id"])
+        options = set(transfers.owner_leader_candidates(snap))
+        latest = c.execute("SELECT * FROM run_leader_changes WHERE run_id=? ORDER BY id DESC LIMIT 1",
+                           (run["id"],)).fetchone()
+        return {"task_version": task["version"], "from_agent": snap.get("leader"),
+                "decision_sha": snap.get("decision_sha"),
+                "candidates": [{k: a.get(k) for k in ("id", "provider", "model")}
+                               for a in snap.get("agents", ()) if isinstance(a, dict) and a.get("id") in options],
+                "change": transfers.leader_out(latest) if latest else None}
+
+    def orchestra_view(self, actor, run_id, after=0, before=None):
+        with self.lock:
+            c = self.conn
+            r = self._orchestra_run(c, actor, run_id)
+            row = c.execute("SELECT * FROM run_orchestra WHERE run_id = ?", (r["id"],)).fetchone()
+            args = [r["id"], max(0, int(after))]
+            where = "run_id = ? AND id > ?"
+            if before is not None:
+                where += " AND id < ?"
+                args.append(int(before))
+            incremental = bool(after) and before is None
+            order = "ASC" if incremental else "DESC"
+            events = [dict(x) for x in c.execute(
+                f"SELECT * FROM run_events WHERE {where} ORDER BY id {order} LIMIT 101", args)]
+            more = len(events) > 100
+            events = events[:100] if incremental else list(reversed(events[:100]))
+            first_event = c.execute("SELECT min(id) FROM run_events WHERE run_id = ?", (r["id"],)).fetchone()[0]
+            controls = [dict(x) for x in c.execute(
+                "SELECT * FROM run_controls WHERE run_id = ? ORDER BY id DESC LIMIT 30", (r["id"],))]
+            snap = json.loads(row["snapshot"]) if row else {}
+            return {"run": self.run_dict(r), "snapshot": snap,
+                    "leader_control": self.owner_leader_controls(c, actor, r, snap),
+                    "updated_at": row["updated_at"] if row else None, "events": events,
+                    "more": more, "first_event": first_event, "controls": controls,
+                    "notices": self.run_notices(c, r['id'])}
+
+    def orchestra_report(self, actor, run_id, body):
+        with self.tx() as c:
+            r = self._orchestra_run(c, actor, run_id, write=True)
+            if actor.get("kind") != "model" or r["executor"] != actor["id"]:
+                raise ApiError(403, "отчитывается исполнитель этого запуска")
             if r["status"] not in ("started", "working", "blocked"):
-                return {"ok": False, "status": r["status"], "stop": False}
-            sets = {}
-            for k in ("session", "bg", "folder"):
-                if k in body:
-                    sets[k] = v_text(body[k], k, 300)
-            for k in ("week_start", "week_now"):
-                if body.get(k) is not None:
-                    sets[k] = v_num(body[k], k, 0, 100)
-            for k, n in (("question", 2000), ("result", 4000), ("reason", 500)):
-                if k in body:
-                    sets[k] = v_text(body[k], k, n)
-            moved = bool(status) and status != r["status"]
-            if status:
-                sets["status"] = status
-            if status in ("asked", "done", "failed", "stopped"):
-                sets.update(finished_at=now_iso(), stop_requested=0)
-            sets["updated_at"] = now_iso()
-            c.execute(f"UPDATE runs SET {', '.join(k + ' = ?' for k in sets)} WHERE id = ?", (*sets.values(), r["id"]))
-            r = self._run_row(c, r["id"])
-            if moved and status != "working":
-                task = c.execute("SELECT * FROM tasks WHERE id = ?", (r["task_id"],)).fetchone()
-                d = self.run_dict(r)
-                line = f"Сессия ИИ: {RUN_RU[status]}" + (f" — {r['reason']}" if r["reason"] else "")
-                line += f" · {minutes_between(r['started_at'], r['finished_at'] or now_iso())} мин"
-                if d["spent"] is not None:
-                    line += f" · {pct(d['spent'])} недели"
-                if task:
-                    self._journal(c, actor, actor.get("via"), "run", task=task, text=r["question"] or r["result"],
-                                  changes=[line])
-                event = {"run": d, "title": task["title"] if task else "", "line": line,
-                         "executor": self._actor_name(c, r["executor"])}
-            if moved or "question" in sets or "result" in sets:
-                self.bump(c)
-            stop = bool(r["stop_requested"])
-        if event and self.notify:
-            self.notify(event)
-        return {"ok": True, "status": r["status"], "stop": stop}
+                raise ApiError(409, "запуск уже завершён")
+            if "snapshot" in body:
+                snap = body["snapshot"]
+                if not isinstance(snap, dict) or len(json.dumps(snap, ensure_ascii=False).encode("utf-8")) > 300000:
+                    raise ApiError(400, "слишком большой снимок оркестра")
+                allowed = ("phase", "reeves_run", "leader", "agents", "questions", "summary", "checkpoint",
+                           "budget_note", "usage", "decision_sha", "leader_candidates", "quota_stop")
+                if set(snap) - set(allowed) or not isinstance(snap.get("agents", []), list):
+                    raise ApiError(400, "неверный снимок оркестра")
+                if len(snap.get("agents", [])) > 12 or len(snap.get("questions", [])) > 20:
+                    raise ApiError(400, "слишком много участников или вопросов")
+                if 'usage' in snap:
+                    v_usage(snap['usage'])
+                if 'quota_stop' in snap:
+                    cause = snap["quota_stop"]
+                    if (not isinstance(cause, dict) or set(cause) != {"code", "provider"}
+                            or cause["code"] not in ("provider_exhausted", "task_budget_exhausted", "source_changed",
+                                                     "source_unavailable", "source_ceiling")
+                            or (cause["provider"] is not None and (not isinstance(cause["provider"], str)
+                                or not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", cause["provider"])))):
+                        raise ApiError(400, "Неверная причина остановки по квоте.")
+                candidates = snap.get('leader_candidates', {})
+                if (not isinstance(candidates, dict) or len(candidates) > 12 or
+                        any(not isinstance(k, str) or not isinstance(v, str) or len(k) > 100 or len(v) > 100
+                            for k, v in candidates.items())):
+                    raise ApiError(400, 'Неверные участники смены ведущего.')
+                c.execute("INSERT OR REPLACE INTO run_orchestra VALUES (?, ?, ?)",
+                          (r["id"], now_iso(), json.dumps(snap, ensure_ascii=False)))
+                task = c.execute('SELECT title FROM tasks WHERE id=?', (r['task_id'],)).fetchone()
+                base = {'run': self.run_dict(r), 'title': task['title'] if task else '',
+                        'executor': self._actor_name(c, r['executor'])}
+                for q in snap.get('questions', []):
+                    if not isinstance(q, dict) or not isinstance(q.get('text'), str) or not q['text'].strip():
+                        raise ApiError(400, 'неверный вопрос оркестра')
+                    question = q['text'][:4000]
+                    self._queue_run_notice(c, dict(base, kind='question', body=question,
+                        line='Оркестр ждёт вашего ответа.'),
+                        'question:'+sha(str(q.get('id') or question)))
+                for a in snap.get('agents', []):
+                    if isinstance(a, dict) and a.get('status') in ('permission', 'attention'):
+                        text = 'Нужно ваше действие в клиенте '+str(a.get('provider', ''))+'. Откройте запрос в Пульте.'
+                        self._queue_run_notice(c, dict(base, kind='permission', body=text,
+                            line='Оркестр ожидает действия человека.'),
+                            'permission:'+sha(str(a.get('id'))+':'+str(a.get('screen_sha'))))
+            events = body.get("events", [])
+            if not isinstance(events, list) or len(events) > 30:
+                raise ApiError(400, "events: не более 30 событий")
+            for e in events:
+                seq = v_int(e.get("seq"), "seq")
+                if seq < 1:
+                    raise ApiError(400, "seq должен быть положительным")
+                source = v_text(e.get("source"), "source", 100, required=True)
+                kind = v_text(e.get("kind"), "kind", 40, required=True)
+                agent = v_text(e.get("agent", ""), "agent", 100)
+                text = v_text(e.get("text", ""), "text", 16000)
+                c.execute("INSERT OR IGNORE INTO run_events(run_id, source, seq, at, kind, agent, text) "
+                          "VALUES (?, ?, ?, ?, ?, ?, ?)", (r["id"], source, seq, now_iso(), kind, agent, text))
+                if kind == 'error':
+                    task = c.execute('SELECT title FROM tasks WHERE id=?', (r['task_id'],)).fetchone()
+                    self._queue_run_notice(c, {'run':self.run_dict(r), 'title':task['title'] if task else '',
+                        'executor':self._actor_name(c,r['executor']), 'kind':'error', 'body':text[:2400],
+                        'line':'Оркестру нужна проверка: ошибка координатора.'}, 'error:'+sha(text))
+            key_claims = []
+            for update in body.get("updates", [])[:30]:
+                if update.get("status") not in ("claimed", "delivered", "failed"):
+                    raise ApiError(400, "неверный статус команды")
+                command_id = int(update["id"])
+                key_action = c.execute("SELECT * FROM run_controls WHERE run_id=? AND id=? AND kind='key'",
+                                       (r["id"], command_id)).fetchone()
+                if key_action:
+                    if update["status"] == "claimed":
+                        if key_action["status"] != "pending":
+                            continue
+                        screen = c.execute("SELECT updated_at,snapshot FROM run_orchestra WHERE run_id=?",
+                                           (r["id"],)).fetchone()
+                        project = c.execute("SELECT project_id FROM tasks WHERE id=?", (r["task_id"],)).fetchone()
+                        owner = c.execute(
+                            "SELECT 1 FROM actors caller JOIN actors executor ON executor.owner_id=caller.id "
+                            "WHERE caller.id=? AND caller.kind='person' AND caller.active=1 "
+                            "AND executor.id=? AND executor.active=1", (key_action["requested_by"], r["executor"])
+                        ).fetchone()
+                        now = time.time()
+                        if (r["stop_requested"] or not project or not owner
+                                or self.access(c, key_action["requested_by"]).get(project["project_id"], 0) < 2
+                                or not fresh_orchestra_snapshot(key_action["at"], now)
+                                or not native_screen_matches(screen, key_action["agent"], key_action["screen_sha"], now)):
+                            c.execute("UPDATE run_controls SET status='failed',result=? WHERE id=?",
+                                      ("Снимок или полномочия изменились до отправки.", command_id))
+                            continue
+                        key_claims.append(command_id)
+                    elif key_action["status"] != "claimed":
+                        continue
+                c.execute("UPDATE run_controls SET status = ?, result = ? WHERE run_id = ? AND id = ? "
+                          "AND status IN ('pending', 'claimed')", (update["status"],
+                          v_text(update.get("result", ""), "result", 1000), r["id"], command_id))
+            if 'leader_report' in body:
+                self.transfers().leader_report(c, actor, r, body['leader_report'])
+            controls = [dict(x) for x in c.execute(
+                "SELECT * FROM run_controls WHERE run_id = ? AND status = 'pending' ORDER BY id LIMIT 30", (r["id"],))]
+            return {"ok": True, "controls": controls, "key_claims": key_claims, "stop": bool(r["stop_requested"]),
+                    "leader_change": self.transfers().leader_for_runner(c, r)}
+
+    def orchestra_control(self, actor, run_id, body):
+        with self.tx() as c:
+            r = self._orchestra_run(c, actor, run_id, write=True)
+            self._executor(c, actor, r["executor"])
+            if r["status"] not in ("started", "working", "blocked"):
+                raise ApiError(409, "команды принимаются только во время работы")
+            snapshot = c.execute("SELECT updated_at,snapshot FROM run_orchestra WHERE run_id = ?",
+                                 (r["id"],)).fetchone()
+            if not snapshot:
+                raise ApiError(409, "координатор ещё не начал этот запуск")
+            kind = body.get("kind")
+            if kind not in ("message", "pause", "resume", "interrupt", "key", "checkpoint", "usage_refresh"):
+                raise ApiError(400, "неизвестная команда оркестра")
+            text = v_text(body.get("text", ""), "text", 4000, required=kind == "message")
+            agent = v_text(body.get("agent", ""), "agent", 100)
+            key = body.get("key", "")
+            screen = body.get("screen_sha", "")
+            if kind == "key" and (key not in ("enter", "escape", "up", "down", "left", "right", "tab", "space")
+                                  or not isinstance(screen, str) or not re.fullmatch(r"[0-9a-f]{64}", screen)):
+                raise ApiError(400, "клавише нужны показанный снимок и его SHA-256")
+            if kind == "key":
+                if not native_screen_matches(snapshot, agent, screen, time.time()):
+                    raise ApiError(409, "Запрос разрешения изменился или устарел. Откройте свежий снимок.")
+                previous = c.execute(
+                    "SELECT 1 FROM run_controls WHERE run_id=? AND kind='key' AND agent=? AND screen_sha=? "
+                    "AND (status IN ('pending','claimed') OR (key='enter' AND status='delivered'))",
+                    (r["id"], agent, screen)
+                ).fetchone()
+                if previous:
+                    raise ApiError(409, "Действие для этого снимка уже принято. Откройте новый снимок.")
+            if c.execute("SELECT count(*) FROM run_controls WHERE run_id = ? AND status = 'pending'", (r["id"],)).fetchone()[0] >= 30:
+                raise ApiError(409, "слишком много ожидающих команд")
+            c.execute("INSERT INTO run_controls(run_id, requested_by, at, kind, agent, text, key, screen_sha) "
+                      "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (r["id"], actor["id"], now_iso(), kind, agent, text,
+                       key if kind == "key" else "", screen if kind == "key" else ""))
+            ident = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+            t = c.execute("SELECT * FROM tasks WHERE id = ?", (r["task_id"],)).fetchone()
+            self._journal(c, actor, actor.get("via"), "run", task=t,
+                          text=text, changes=["Команда оркестру: " + kind + (" · " + agent if agent else "")])
+            return {"id": ident, "status": "pending"}
 
     # ----- Telegram: привязка чата к человеку и ответы на уведомления -----
 
@@ -1591,6 +2327,10 @@ class DB:
         exists = c.execute(f"SELECT 1 FROM {table} WHERE id = ?", (ident,)).fetchone()
         if exists:
             if values:
+                if table == 'actors':
+                    old = c.execute('SELECT * FROM actors WHERE id=?', (ident,)).fetchone()
+                    if any(k in values and old[k] != values[k] for k in ('owner_id', 'kind', 'active')):
+                        global_usage.UsageStore.invalidate(c, ident)
                 c.execute(f"UPDATE {table} SET {', '.join(k + ' = ?' for k in values)} WHERE id = ?",
                           (*values.values(), ident))
             return False
@@ -1779,6 +2519,8 @@ class DB:
                     c.execute(f"UPDATE actors SET {', '.join(k + ' = ?' for k in values)} WHERE id = ?",
                               (*values.values(), ident))
                     self._guard_owners(c)
+                    if set(values).intersection(('owner_id', 'kind', 'active')):
+                        global_usage.UsageStore.invalidate(c, ident)
                     if values.get("active") == 0:
                         c.execute("DELETE FROM sessions WHERE actor_id = ?", (ident,))
                     bits = []
@@ -2179,10 +2921,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         wait = body.get("wait") or 0
         wait = max(0, min(int(wait), POLL_WAIT_MAX)) if isinstance(wait, (int, float)) else 0
         out = db.runner_poll(actor, body)
+        if 'duty_contract' in out:
+            return self.send_json(200, out)
+        usage_receipt = {k: v for k, v in out.items() if k.startswith('usage_')}
         deadline = time.time() + wait
-        while not out["run"] and not out["stop"] and time.time() < deadline:
+        while (not out["run"] and not out["stop"] and not out['handoff_offers'] and not out['handoff_source_offers'] and
+               out.get('usage_request', {}).get('status') != 'requested' and time.time() < deadline):
             time.sleep(1)
             out = db.runner_poll(actor, body, beat=False)
+            out = {**usage_receipt, **out}
         return self.send_json(200, out)
 
     def upload(self, actor, key):
@@ -2266,7 +3013,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(chunk)
 
     def base_url(self):
-        return ("https" if self.server.tls else "http") + "://" + (self.headers.get("Host") or "127.0.0.1")
+        return ("https" if self.server.tls or self.server.proxy else "http") + "://" + (self.headers.get("Host") or "127.0.0.1")
 
     def cookie(self, name):
         for part in (self.headers.get("Cookie") or "").split(";"):
@@ -2346,6 +3093,49 @@ class Handler(http.server.BaseHTTPRequestHandler):
             st = db.state(actor)
             st["limits"] = {"file": self.server.file_max}
             return self.send_json(200, st, [("ETag", etag)])
+        if method == "GET" and parts == ["control-center"]:
+            return self.send_json(200, db.control_center(actor))
+        if method == 'GET' and parts == ['control', 'participants']:
+            with db.lock:
+                return self.send_json(200, {'participants': db.participant_observations(db.conn, actor)})
+        if parts == ['control', 'handoffs'] and method == 'POST':
+            def read_blob(file):
+                with open(blob_path(self.server.files_dir, file['sha']), 'rb') as stream:
+                    return stream.read(handoff.MAX_PACKAGE + 1)
+            body = self.read_json()
+            if body.get('to_executor') == duty_runner.ACTOR:
+                raise ApiError(409, 'Используйте отдельный явно разрешённый маршрут light для VDS.')
+            transfers = db.transfers()
+            result = (transfers.leader_request(actor, body, read_blob) if body.get('kind') == 'leader' else
+                      transfers.request(actor, body, read_blob))
+            return self.send_json(200, result)
+        if parts[:2] == ['control', 'leader-changes'] and len(parts) == 3 and method in ('GET', 'POST'):
+            transfers = db.transfers()
+            if method == 'POST':
+                return self.send_json(200, transfers.leader_accept(actor, parts[2], self.read_json()))
+            return self.send_json(200, transfers.leader_get(actor, parts[2]))
+        if method == "POST" and len(parts) == 4 and parts[:2] == ["control", "leader-changes"] and parts[3] == "material":
+            return self.send_json(200, db.transfers().owner_leader_material(actor, parts[2], self.read_json()))
+        if parts[:2] == ['control', 'handoffs'] and len(parts) in (3, 4):
+            ident = parts[2]
+            if len(parts) == 3 and method == 'GET':
+                return self.send_json(200, db.transfers().get(actor, ident))
+            if len(parts) == 4 and method == 'POST' and parts[3] in ('ready', 'source-ready', 'accept', 'cancel'):
+                body = self.read_json()
+                transfers = db.transfers()
+                result = (transfers.cancel(actor, ident) if parts[3] == 'cancel' else
+                          getattr(transfers, parts[3].replace('-', '_'))(actor, ident, body))
+                return self.send_json(200, result)
+        if method == "GET" and parts == ["usage"]:
+            return self.send_json(200, global_usage.UsageStore(db, v_usage, ApiError).read(actor))
+        if method == "POST" and parts == ["usage", "refresh"]:
+            return self.send_json(200, global_usage.UsageStore(db, v_usage, ApiError).refresh(actor, self.read_json()))
+        if method == "POST" and parts == ["control-center", "delegate"]:
+            return self.send_json(200, db.control_delegate(actor, self.read_json()))
+        if method == "POST" and len(parts) == 3 and parts[:2] == ["control-center", "run"]:
+            return self.send_json(200, db.control_action(actor, parts[2], self.read_json()))
+        if method == "POST" and len(parts) == 3 and parts[:2] == ["control-center", "task"]:
+            return self.send_json(201, db.control_start(actor, urllib.parse.unquote(parts[2]), self.read_json()))
         if method == "GET" and parts == ["me"]:
             return self.send_json(200, {"me": public_actor(actor), "via": actor.get("via")})
         if method == "GET" and parts == ["digest"]:
@@ -2368,6 +3158,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send_json(200, db.save_settings(actor, self.read_json()))
         if method == "POST" and parts == ["runner", "poll"]:
             return self.runner_poll(actor)
+        if head == "run" and len(parts) == 3 and parts[2] == "orchestra":
+            if method == "GET":
+                try:
+                    after = int(one("after", 0))
+                    before = int(one("before")) if one("before") is not None else None
+                except ValueError:
+                    raise ApiError(400, "after и before — числа") from None
+                return self.send_json(200, db.orchestra_view(actor, parts[1], after, before))
+            if method == "POST":
+                return self.send_json(200, db.orchestra_report(actor, parts[1], self.read_json()))
+        if method == "POST" and head == "run" and len(parts) == 3 and parts[2] == "control":
+            return self.send_json(201, db.orchestra_control(actor, parts[1], self.read_json()))
+        if method == "POST" and head == "run" and len(parts) == 3 and parts[2] == "owner-leader":
+            return self.send_json(200, db.transfers().owner_leader_request(actor, parts[1], self.read_json()))
         if method == "POST" and head == "run" and len(parts) == 3 and parts[2] in ("stop", "reply", "report"):
             body = self.read_json()
             if parts[2] == "stop":
@@ -2398,6 +3202,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     body = self.read_json()
                     text = v_text(body.get("text"), "комментарий", 4000, required=True)
                     return self.send_json(200, db.update_task(actor, key, {"comment": text}))
+                if parts[2:] == ["owner-rights"] and method in ("GET", "PATCH"):
+                    if method == "GET":
+                        return self.send_json(200, db.owner_card_rights(actor, key))
+                    body = self.read_json()
+                    if not isinstance(body, dict):
+                        raise ApiError(400, "Нужен объект прав по карточке.")
+                    return self.send_json(200, db.owner_card_rights(actor, key, body))
                 if method == "POST" and parts[2:] == ["files"]:
                     return self.upload(actor, key)
                 if method == "POST" and parts[2:] == ["run"]:
@@ -2659,7 +3470,16 @@ class TelegramBot:
 
     def send_loop(self):
         while True:
-            chat, text, run_id = self.out.get()
+            notice = self.db.pending_run_notice()
+            if notice:
+                self.deliver_run_notice(notice)
+            try:
+                item = self.out.get(timeout=1)
+            except queue.Empty:
+                continue
+            if item is None:
+                continue  # Wake up after a committed run event.
+            chat, text, run_id = item
             for attempt in range(3):
                 try:
                     msg = self.call("sendMessage", {"chat_id": chat, "text": text[:DIGEST_LIMIT],
@@ -2670,6 +3490,20 @@ class TelegramBot:
                 except RuntimeError as e:
                     print(f"telegram: {e}", file=sys.stderr)
                     time.sleep(5 * (attempt + 1))
+
+    def deliver_run_notice(self, notice):
+        event = json.loads(notice['payload'])
+        run = event['run']
+        tg = self.db.tg_of(run['requested_by'])
+        if not tg:
+            self.db.finish_run_notice(notice['id'], error='Telegram получателя не привязан к Пульту.')
+            return
+        try:
+            msg = self.call('sendMessage', {'chat_id': tg['chat'], 'text': self.run_notice_text(event)[:DIGEST_LIMIT],
+                                           'disable_web_page_preview': 'true'})
+            self.db.finish_run_notice(notice['id'], chat=tg['chat'], message=msg['message_id'])
+        except RuntimeError as exc:
+            self.db.finish_run_notice(notice['id'], error=str(exc))
 
     def poll_loop(self):
         while not self.username:
@@ -2720,6 +3554,13 @@ class TelegramBot:
         if not text:
             return self.send(chat, "Понимаю только текст.")
         try:
+            # Questions of a live orchestra belong to that run; a reply must not
+            # enqueue a second model session or silently extend its allowance.
+            view = self.db.orchestra_view(dict(me, via='telegram'), run_id)
+            if view['run']['status'] in ('started', 'working', 'blocked') and view['snapshot']:
+                self.db.orchestra_control(dict(me, via='telegram'), run_id,
+                    {'kind':'message', 'text':text, 'agent':view['snapshot'].get('leader', '')})
+                return self.send(chat, 'Передал ответ в текущий оркестр '+view['run']['task']+'.', run_id)
             out = self.db.reply_run(dict(me, via="telegram"), run_id, {"message": text})
         except ApiError as e:
             return self.send(chat, f"Не передал: {e}")
@@ -2727,22 +3568,30 @@ class TelegramBot:
                         f"заявку.", out["run"]["id"])
 
     def notify(self, event):
-        """Событие сессии — тому, кто её запустил, если его Telegram привязан."""
+        """Wake the sender; the event itself is already durable in run_notices."""
+        self.out.put(None)
+
+    def run_notice_text(self, event):
         run = event["run"]
-        tg = self.db.tg_of(run["requested_by"])
-        if not tg:
-            return
         lines = [f"{run['task']} · {event['title']}", event["line"].replace("Сессия ИИ", event["executor"], 1)]
-        body = run["question"] if run["status"] == "asked" else run["result"]
+        body = event.get('body') or (run["question"] if run["status"] == "asked" else run["result"])
         if body:
-            lines += ["", short(body, 1500)]
+            lines += ["", short(body, 2400)]
+        if run['status'] == 'asked' and run['result'] and run['result'] != body:
+            lines += ['', short(run['result'], 1000)]
         if run["status"] == "blocked" and run["bg"]:
             lines += ["", f"На том компьютере: claude attach {run['bg']}"]
         if self.base_url:
             lines += ["", f"{self.base_url}/#t={urllib.parse.quote(run['task'])}"]
-        if run["status"] != "blocked":
+        if event.get('kind') == 'question':
+            lines.append('Ответьте на это сообщение: ответ получит текущая команда, время запуска не продлевается.')
+        elif event.get('kind') == 'permission':
+            lines.append('Разрешение подтверждается кнопками на снимке в Пульте.')
+        elif event.get('kind') == 'error':
+            lines.append('Откройте карточку Пульта: состояние и ошибка сохранены.')
+        elif run["status"] != "blocked":
             lines.append("Ответьте на это сообщение, чтобы продолжить сессию.")
-        self.send(tg["chat"], "\n".join(lines), run["id"])
+        return '\n'.join(lines)
 
 
 def digest_cmd(args):

@@ -1,0 +1,43 @@
+/* Recommendations must not turn unknown or rounded observations into quota. */
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const path = require('node:path');
+const sandbox = {window:{},Date,Map,Number,String,Object};
+vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../server/static/quota-ui.js'),'utf8'),sandbox);
+const ui = sandbox.window.PultQuota;
+assert.equal(ui.providerName('zai'),'z.ai (GLM)');
+const metric = value => ({value,unit:'percent',basis:'source'});
+const window = (id,value) => ({id,label:id,remaining:value === null ? null : metric(value)});
+const provider = (windows,extra={}) => ({provider:'codex',status:'ok',stale:false,fetched_at:new Date().toISOString(),windows,...extra});
+const snapshot = {source_online:true,stale_seconds:600};
+const tone = item => ui.classify(item,snapshot)[0].tone;
+assert.equal(tone(provider([window('five',92),window('week',8)])),'critical');
+assert.equal(tone(provider([window('five',92),window('week',22)])),'warn');
+assert.equal(tone(provider([window('five',92),window('week',80)])),'good');
+assert.equal(tone(provider([window('five',92),window('week',null)])),'unknown');
+assert.equal(tone(provider([window('five',8),window('week',null)])),'critical');
+for(const extra of [{stale:true},{status:'error'},{status:'unavailable'},{fetched_at:null},{fetched_at:new Date(Date.now()-700000).toISOString()}]) {
+  assert.equal(tone(provider([window('week',80)],extra)),'unknown');
+}
+assert.equal(ui.classify(provider([window('week',80)]),{...snapshot,source_online:false})[0].tone,'unknown');
+const separate=ui.classify(provider([window('Gemini · Week',88),window('Claude · Week',7)],{provider:'google',status:'exhausted'}),snapshot);
+assert.equal(separate.length,2);
+assert.equal(separate[0].tone,'good');
+assert.equal(separate[1].tone,'critical');
+const factory=provider([window('five',0)],{provider:'factory',source_kind:'factory_native_limits'});
+assert.equal(ui.classify(factory,snapshot)[0].approximate,true);
+assert.match(ui.renderProvider(factory,snapshot),/≈0%/);
+assert.doesNotMatch(ui.renderProvider(factory,snapshot),/лимит исчерпан/);
+assert.match(ui.renderProvider(factory,snapshot),/<meter /);
+assert.doesNotMatch(ui.renderProvider(factory,snapshot),/ style=/);
+assert.doesNotMatch(ui.renderProvider(provider([window('week',90)],{stale:true}),snapshot),/<meter /);
+assert.equal(ui.percent({value:.8,unit:'ratio'}),80);
+assert.equal(ui.percent({value:null,unit:'percent'}),null);
+assert.equal(ui.percent({value:80,unit:'credits'}),null);
+assert.match(ui.number(.0001),/^</);
+assert.match(ui.number(99.999),/^>/);
+const malicious=ui.renderProvider(provider([window('<img src=x onerror=alert(1)>',42)]),snapshot);
+assert.doesNotMatch(malicious,/<img /);
+assert.match(malicious,/&lt;img /);
+console.log('Quota presentation: passed unknown/stale/partial, native units, independent Google groups, rounded Factory, XSS and CSP-safe meters.');
