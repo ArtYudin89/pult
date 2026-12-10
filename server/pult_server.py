@@ -56,6 +56,11 @@ import pult_global_usage as global_usage
 import pult_handoff as handoff
 import pult_duty as duty_runner
 
+try:
+    from . import pult_chat
+except ImportError:
+    import pult_chat
+
 STATUSES = ("inbox", "next", "doing", "wait", "done", "dropped")
 CLOSED = ("done", "dropped")
 STATUS_RU = {"inbox": "Входящие", "next": "Следующие", "doing": "В работе",
@@ -633,7 +638,7 @@ class DB:
         self.conn.row_factory = sqlite3.Row
         for pragma in ("foreign_keys=ON", "journal_mode=WAL", "synchronous=NORMAL", "busy_timeout=5000"):
             self.conn.execute("PRAGMA " + pragma)
-        self.conn.executescript(SCHEMA + handoff.SCHEMA + duty_runner.SCHEMA)
+        self.conn.executescript(SCHEMA + handoff.SCHEMA + duty_runner.SCHEMA + pult_chat.SCHEMA)
         self.migrate()
 
     def transfers(self):
@@ -2760,6 +2765,7 @@ CONTENT_TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset
 PAGES = {"/": "index.html", "/login": "login.html"}
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; "
        "connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+CHAT_UI_CSP = CSP.replace("frame-ancestors 'none'", "frame-ancestors 'self'")
 
 
 def load_static(root):
@@ -2808,9 +2814,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     # ----- ответы -----
 
-    def common_headers(self, csp=CSP):
+    def common_headers(self, csp=CSP, frame_options="DENY"):
         for k, v in (("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer"),
-                     ("X-Frame-Options", "DENY"), ("Cross-Origin-Opener-Policy", "same-origin"),
+                     ("X-Frame-Options", frame_options), ("Cross-Origin-Opener-Policy", "same-origin"),
                      ("Cross-Origin-Resource-Policy", "same-origin"), ("X-Robots-Tag", "noindex, nofollow"),
                      ("Permissions-Policy", "camera=(), microphone=(), geolocation=()"),
                      ("Content-Security-Policy", csp)):
@@ -2818,7 +2824,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def finish_unread(self):
         """Ошибка до чтения тела: остаток тела испортит следующий запрос — соединение закрываем."""
-        if not self.body_read and int(self.headers.get("Content-Length") or 0) > 0:
+        if not self.body_read and (self.headers.get("Content-Length") not in (None, "0")
+                                   or self.headers.get("Transfer-Encoding")):
             self.close_connection = True
             self.send_header("Connection", "close")
 
@@ -2853,7 +2860,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.body_read = False
         try:
             url = urllib.parse.urlsplit(self.path)
-            if url.path.startswith("/api/"):
+            if url.path == "/api/chat" or url.path.startswith("/api/chat/"):
+                self.chat_api(method, url.path, url.query)
+            elif url.path.startswith(pult_chat.MOUNT) and method in ("GET", "HEAD"):
+                self.chat_asset(url.path[len(pult_chat.MOUNT):])
+            elif url.path.startswith("/api/"):
                 self.api(method, url.path[len("/api/"):].strip("/").split("/"), urllib.parse.parse_qs(url.query))
             elif method in ("GET", "HEAD"):
                 self.static(url.path)
@@ -2861,6 +2872,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_plain(405, "метод не поддерживается")
         except ApiError as e:
             self.send_json(e.status, {"error": e.message, **e.extra})
+        except pult_chat.ChatError as e:
+            self.send_json(e.status, {"error": str(e)})
         except (ConnectionError, socket.timeout, ssl.SSLError):
             self.close_connection = True
         except Exception:
@@ -2888,7 +2901,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(f["body"])))
         self.send_header("ETag", f["etag"])
         self.send_header("Cache-Control", f["cache"])
-        self.common_headers()
+        self.common_headers(CSP + "; frame-src 'self'" if name == "index.html" else CSP)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(f["body"])
@@ -2896,10 +2909,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def read_json(self, limit=1 << 20):
         if self.headers.get("Transfer-Encoding"):
             raise ApiError(411, "нужен Content-Length")
+        if len(self.headers.get_all("Content-Length", [])) > 1:
+            raise ApiError(400, "неоднозначный Content-Length")
         try:
             n = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             raise ApiError(400, "неверный Content-Length") from None
+        if n < 0:
+            raise ApiError(400, "неверный Content-Length")
         if n > limit:
             raise ApiError(413, "слишком большой запрос")
         ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
@@ -3073,6 +3090,50 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if origin and urllib.parse.urlsplit(origin).netloc != host:
             raise ApiError(403, "чужой Origin")
 
+    def require_page_origin(self):
+        if self.headers.get_all("X-Pult", []) != ["1"]:
+            raise ApiError(403, "запрос не со страницы Пульта")
+        if len(self.headers.get_all("Host", [])) != 1 or self.headers.get_all("Origin", []) != [self.base_url()]:
+            raise ApiError(403, "чужой Origin")
+
+    def require_chat_owner(self):
+        actor = self.authenticate()
+        db = self.server.db
+        with db.lock:
+            if actor["kind"] != "person" or not db.is_owner(db.conn, actor["id"]):
+                raise ApiError(403, "Чат доступен только владельцу Пульта.")
+
+    def chat_stream_authorized(self):
+        try:
+            self.require_chat_owner()
+        except ApiError:
+            return False
+        return True
+
+    def chat_asset(self, name):
+        self.require_chat_owner()
+        content_type, body = self.server.chat.asset(name or "index.html")
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.common_headers(CHAT_UI_CSP, frame_options="SAMEORIGIN")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def chat_api(self, method, path, query):
+        self.require_chat_owner()
+        if method in pult_chat.MUTATING:
+            self.require_page_origin()
+        prefix = "/api/chat/v1/hosts"
+        if method == "GET" and path == prefix:
+            return self.send_json(200, self.server.chat.registry())
+        match = re.fullmatch(prefix + r"/([A-Za-z0-9_-]{1,64})(/api/.*)", path)
+        if not match:
+            raise ApiError(404, "Маршрут чата не найден.")
+        return self.server.chat.relay(self, method, *match.groups(), query)
+
     def api(self, method, parts, query):
         db = self.server.db
         one = lambda name, default=None: (query.get(name) or [default])[0]  # noqa: E731
@@ -3091,6 +3152,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             st = db.state(actor)
+            st["chat_enabled"] = bool(st["owner"] and actor["kind"] == "person" and self.server.chat.root)
             st["limits"] = {"file": self.server.file_max}
             return self.send_json(200, st, [("ETag", etag)])
         if method == "GET" and parts == ["control-center"]:
@@ -3283,13 +3345,14 @@ class Server(http.server.ThreadingHTTPServer):
     request_queue_size = 32
 
     def __init__(self, addr, db, static, ssl_ctx=None, dev_actor=None, files_dir=None, file_max=FILE_MAX,
-                 files_quota=FILES_QUOTA, proxy=False):
+                 files_quota=FILES_QUOTA, proxy=False, chat=None):
         self.db, self.static, self.ssl_ctx, self.dev_actor = db, static, ssl_ctx, dev_actor
         self.files_dir, self.file_max, self.files_quota = files_dir, file_max, files_quota
         self.tls = ssl_ctx is not None
         self.proxy = proxy
         self.limiter = LoginLimiter()
         self.bot = None  # TelegramBot, если серверу дан токен бота
+        self.chat = chat if chat is not None else pult_chat.Chat({})
         super().__init__(addr, Handler)
 
     def finish_request(self, request, client_address):
@@ -3352,6 +3415,7 @@ def upkeep_loop(db, db_path, backup_dir, files_dir):
 
 
 def serve(args):
+    chat = pult_chat.Chat.from_env()
     os.makedirs(os.path.dirname(os.path.abspath(args.db)), exist_ok=True)
     db = DB(args.db)
     db.expire_sessions()
@@ -3378,12 +3442,13 @@ def serve(args):
         ctx.load_cert_chain(cert, key)
     threading.Thread(target=upkeep_loop, args=(db, args.db, args.backup_dir, files_dir), daemon=True).start()
     srv = Server((host, args.port), db, static, ctx, args.dev_actor, files_dir,
-                 int(args.file_max_mb * (1 << 20)), int(args.files_quota_mb * (1 << 20)), proxy=args.proxy)
+                 int(args.file_max_mb * (1 << 20)), int(args.files_quota_mb * (1 << 20)), proxy=args.proxy, chat=chat)
     tg_file = args.tg_token_file or os.path.join(os.environ.get("CREDENTIALS_DIRECTORY", ""), "tg")
     if args.tg_token_file or (os.environ.get("CREDENTIALS_DIRECTORY") and os.path.exists(tg_file)):
         srv.bot = TelegramBot(db, read_bot_token(tg_file), args.url, api=args.tg_api)
         db.notify = srv.bot.notify
         srv.bot.start()
+        chat.start_notices(db, srv.bot, now_iso)
     print(f"pult: {'http' if ctx is None else 'https'}://{host}:{args.port}, база {args.db}"
           + (", бот Telegram" if srv.bot else ""), file=sys.stderr)
     srv.serve_forever()

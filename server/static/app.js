@@ -368,6 +368,7 @@
     const expanded = route.view === "a" ? route.id : route.view === "p" && AREA_OF[route.id] ? AREA_OF[route.id].id : null;
     const item = (view, id, label, n, cls) => '<button class="side-item' + (cls ? " " + cls : "") + '" type="button" data-nav="' + view + (id ? ":" + esc(id) : "") + '" aria-current="' + (route.view === view && (!id || route.id === id)) + '">' + label + '<span class="n">' + n + '</span></button>';
     let h = item("overview", "", ICON_GRID + "Обзор проектов", "") + item("all", "", ICON_LIST + "Все задачи", cnt(S.tasks)) + item("board", "", ICON_BOARD + "Доска", "") + item("control", "", ICON_BOARD + "Управление", "") + item("usage", "", ICON_GRID + "Лимиты", "") + item("log", "", ICON_LOG + "Журнал", "") + item("people", "", ICON_PEOPLE + "Участники", "");
+    if (OWNER && S.chat_enabled) h += item("chat", "", MSG + "Чаты", "");
     h += '<div class="side-group">Подборки</div>';
     QUICK.forEach(([id, label]) => { h += item("q", id, label, cnt(listFor({view: "q", id})) || ""); });
     h += '<div class="side-group">Проекты</div>';
@@ -437,10 +438,23 @@
 
   function renderMain() {
     const main = $("main");
+    const chat = !gate && S && route.view === "chat" && OWNER && S.chat_enabled;
     main.classList.toggle("wide", !gate && route.view === "board");
+    main.classList.toggle("chat-main", !!chat);
     main.parentElement.classList.toggle('usage-layout', !gate && route.view === 'usage');
     if (gate) { main.innerHTML = gateHTML(); return; }
     if (!S) return;
+    if (route.view === "chat") {
+      if (chat) {
+        if (!main.querySelector(".chat-frame")) {
+          main.innerHTML = '<p class="chat-source"><a href="https://github.com/ArtYudin89/orchestra-chat" target="_blank" rel="noopener noreferrer">Исходный код orchestra-chat · GPL v3</a></p>' +
+            '<iframe class="chat-frame" src="/chat-ui/" title="Чаты оркестра"></iframe>';
+        }
+      } else {
+        main.innerHTML = '<p class="empty-main">' + (OWNER ? 'Интерфейс чата не настроен.' : 'Чаты доступны владельцу Пульта.') + '</p>';
+      }
+      return;
+    }
     if (route.view === "control") { renderControl(); return; }
     if (route.view === "usage") { window.PultUsagePage.mount(main, {api, esc, stamp, actorName}); return; }
     if (route.view === "people") { renderPeople(); return; }
@@ -1478,7 +1492,7 @@
       else if (k === "u" && v) u = v;
       else if ((k === "q" || k === "a" || k === "p") && v) r = {view: k, id: v};
       else if (k === "board") r = {view: k, id: v};
-      else if (k === "overview" || k === "all" || k === "log" || k === "people" || k === "control" || k === "usage") r = {view: k};
+      else if (k === "overview" || k === "all" || k === "log" || k === "people" || k === "control" || k === "usage" || k === "chat") r = {view: k};
     });
     if (u && !r) r = {view: "people"};
     return {r, t, u};
