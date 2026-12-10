@@ -94,6 +94,17 @@
     if (!first) return '<p class="qmx-nearest">Свежего времени сброса пока нет.</p>';
     return '<p class="qmx-nearest"><b>Ближайший известный сброс:</b> '+esc(first.row.label)+' · '+esc(first.w.caption)+' · <strong>'+esc(first.w.reset.text)+'</strong>'+(first.w.reset.kind==='range' ? ' (интервал)' : '')+'</p>';
   }
+  function bestBanner(list) {
+    const picks=list.map(row=>{
+      const w5=row.cells.short.find(w=>w.fresh && w.remaining!==null);
+      const w7=row.cells.week.find(w=>w.fresh && w.remaining!==null);
+      const w=w5 || w7 || row.cells.month.find(w=>w.fresh && w.remaining!==null);
+      if (!w || w.remaining<=0) return null;
+      return {label:row.label,pct:Math.round(w.remaining),approx:w.approximate,win:w5 ? '5 ч' : w7 ? 'нед.' : 'мес.'};
+    }).filter(Boolean).sort((a,b)=>b.pct-a.pct).slice(0,2);
+    if (!picks.length) return '';
+    return '<p class="qmx-best"><b>Свободнее сейчас:</b> '+picks.map(p=>'<strong>'+esc(p.label)+'</strong> ('+(p.approx?'≈':'')+p.pct+'% · '+p.win+')').join(', ')+'</p>';
+  }
   function render(sources,period='week',now=Date.now()) {
     const list=rows(sources,period,now);
     if (!list.length) return '<section class="quota-matrix"><p class="qmx-empty">Таблица появится после первого замера.</p></section>';
@@ -102,10 +113,10 @@
       const unobserved=row.cells.other.filter(w=>w.unobserved).length;
       const label='<th scope="row"><button class="qmx-name" type="button" data-quota-jump="'+esc(row.source)+'" data-provider="'+esc(row.provider)+'">'+esc(row.label)+'</button>'+(row.caption ? '<small>'+esc(row.caption)+'</small>' : '')+(multi ? '<small>'+esc(row.host)+'</small>' : '')+'<small class="qmx-source-state">'+esc(row.status)+'</small>'+(unobserved ? '<small class="qmx-source-state">Не подтверждено окон: '+unobserved+'</small>' : '')+'</th>';
       const standard=types.some(([key])=>row.cells[key].length),other=row.cells.other.filter(w=>!w.unobserved);
-      const primary='<tr data-matrix-provider="'+esc(row.provider)+'">'+label+(standard ? types.map(([key])=>'<td class="qmx-cell'+(row.cells[key].length>1?' qmx-multiple':'')+'">'+(row.cells[key].length ? row.cells[key].map(w=>cell(w,row,row.cells[key].length>1)).join('') : '<span class="qmx-absent" aria-label="Такое окно не сообщено">—</span>')+'</td>').join('') : '<td class="qmx-cell qmx-other" colspan="3">'+(other.length ? other.map(w=>cell(w,row,true)).join('') : '<span class="qmx-no-data">Подтверждённого остатка нет</span>')+'</td>')+'</tr>';
+      const primary='<tr data-matrix-provider="'+esc(row.provider)+'">'+label+(standard ? types.map(([key,colLabel])=>'<td class="qmx-cell'+(row.cells[key].length>1?' qmx-multiple':'')+(row.cells[key].length?'':' qmx-empty-cell')+'" data-col-label="'+esc(colLabel)+'">'+(row.cells[key].length ? row.cells[key].map(w=>cell(w,row,row.cells[key].length>1)).join('') : '<span class="qmx-absent" aria-label="Такое окно не сообщено">—</span>')+'</td>').join('') : '<td class="qmx-cell qmx-other" colspan="3">'+(other.length ? other.map(w=>cell(w,row,true)).join('') : '<span class="qmx-no-data">Подтверждённого остатка нет</span>')+'</td>')+'</tr>';
       return primary+(standard && other.length ? '<tr class="qmx-extra"><th scope="row">'+esc(row.label)+'<small>другие окна</small></th><td colspan="3" class="qmx-cell qmx-other">'+other.map(w=>cell(w,row,true)).join('')+'</td></tr>' : '');
     }).join('');
-    return '<section class="quota-matrix" aria-label="Таблица остатков по окнам">'+nearest(list,now)+'<table class="qmx-table"><caption>Верхняя шкала — остаток лимита, нижняя — время до сброса.</caption><colgroup><col class="qmx-service-col"><col><col><col></colgroup><thead><tr><th scope="col">Сервис</th>'+types.map(([,label])=>'<th scope="col">'+label+'</th>').join('')+'</tr></thead><tbody>'+body+'</tbody></table><p class="qmx-legend">Нижняя шкала — оставшаяся доля времени окна; пунктир — нет точных данных. Подсветка — сброс в выбранном периоде. — окно не сообщено · ? нет процента · ≈ источник округляет. Остатки разных окон не складываются.</p></section>';
+    return '<section class="quota-matrix" aria-label="Таблица остатков по окнам">'+bestBanner(list)+nearest(list,now)+'<table class="qmx-table"><caption>Верхняя шкала — остаток лимита, нижняя — время до сброса.</caption><colgroup><col class="qmx-service-col"><col><col><col></colgroup><thead><tr><th scope="col">Сервис</th>'+types.map(([,label])=>'<th scope="col">'+label+'</th>').join('')+'</tr></thead><tbody>'+body+'</tbody></table><p class="qmx-legend">Нижняя шкала — оставшаяся доля времени окна; пунктир — нет точных данных. Подсветка — сброс в выбранном периоде. — окно не сообщено · ? нет процента · ≈ источник округляет. Остатки разных окон не складываются.</p></section>';
   }
   function readDisplay() {try{return localStorage.getItem('pult-quota-display')==='graph' ? 'graph' : 'table';}catch(_){return 'table';}}
   function saveDisplay(value) {try{localStorage.setItem('pult-quota-display',value==='graph'?'graph':'table');}catch(_) {}}

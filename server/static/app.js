@@ -23,6 +23,7 @@
   let P = null, pcard = null, pmode = "view", pid = null, secret = null;
   let boardWho = "", drag = null, suppressClick = 0, waitEdit = null, aiEdit = null;
   let controlSeq = 0, controlData = null;
+  let listStatus = "", listHolder = "", todaySeq = 0, todayUsage = null;
   let uploads = [], upSeq = 0, pumping = false, dropDepth = 0;
 
   const $ = id => document.getElementById(id);
@@ -72,6 +73,9 @@
   const ICON_LOG = '<svg class="vi" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.8" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 4.8V8l2.2 1.4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>';
   const ICON_PEOPLE = '<svg class="vi" viewBox="0 0 16 16" aria-hidden="true"><circle cx="6" cy="5.5" r="2.3" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M1.8 13.5c.5-2.2 2.1-3.4 4.2-3.4s3.7 1.2 4.2 3.4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="11.4" cy="6.3" r="1.8" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M11.1 10.2c1.6 0 2.8.9 3.2 2.7" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>';
   const ICON_BOARD = '<svg class="vi" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.8" y="2.3" width="3.6" height="11.4" rx="1.1" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="6.2" y="2.3" width="3.6" height="7.6" rx="1.1" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="10.6" y="2.3" width="3.6" height="9.4" rx="1.1" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>';
+  const ICON_TODAY = '<svg class="vi" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.2 7.6L8 2.4l5.8 5.2v5.6a.8.8 0 0 1-.8.8H9.8V9.8H6.2V14H3a.8.8 0 0 1-.8-.8V7.6z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';
+  const ICON_CONTROL = '<svg class="vi" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.2 5h11.6M2.2 11h11.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="6" cy="5" r="2" fill="var(--surface)" stroke="currentColor" stroke-width="1.4"/><circle cx="10.4" cy="11" r="2" fill="var(--surface)" stroke="currentColor" stroke-width="1.4"/></svg>';
+  const ICON_USAGE = '<svg class="vi" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 13.5V8.2M8 13.5V2.8M12.8 13.5V5.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
   const CLIP = '<svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M10.6 5.4l-4.7 4.7a1.4 1.4 0 0 0 2 2l5-5a2.8 2.8 0 0 0-4-4l-5 5a4.2 4.2 0 0 0 6 6l4-4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const STEPS = '<svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.3" y="2.3" width="11.4" height="11.4" rx="2.6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M5.2 8.2l1.9 1.9 3.7-4.1" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const MSG = '<svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3h10a1.2 1.2 0 0 1 1.2 1.2v5.6A1.2 1.2 0 0 1 13 11H7.4L4.2 13.6V11H3a1.2 1.2 0 0 1-1.2-1.2V4.2A1.2 1.2 0 0 1 3 3z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';
@@ -366,11 +370,24 @@
     if (!S || gate) { $("side").innerHTML = ""; return; }
     const cnt = l => l.filter(isOpen).length;
     const expanded = route.view === "a" ? route.id : route.view === "p" && AREA_OF[route.id] ? AREA_OF[route.id].id : null;
-    const item = (view, id, label, n, cls) => '<button class="side-item' + (cls ? " " + cls : "") + '" type="button" data-nav="' + view + (id ? ":" + esc(id) : "") + '" aria-current="' + (route.view === view && (!id || route.id === id)) + '">' + label + '<span class="n">' + n + '</span></button>';
-    let h = item("overview", "", ICON_GRID + "Обзор проектов", "") + item("all", "", ICON_LIST + "Все задачи", cnt(S.tasks)) + item("board", "", ICON_BOARD + "Доска", "") + item("control", "", ICON_BOARD + "Управление", "") + item("usage", "", ICON_GRID + "Лимиты", "") + item("log", "", ICON_LOG + "Журнал", "") + item("people", "", ICON_PEOPLE + "Участники", "");
+    const item = (view, id, label, n, cls, ncls) => '<button class="side-item' + (cls ? " " + cls : "") + '" type="button" data-nav="' + view + (id ? ":" + esc(id) : "") + '" aria-current="' + (route.view === view && (!id || route.id === id)) + '">' + label + (n !== "" ? '<span class="n' + (ncls ? " " + ncls : "") + '">' + n + '</span>' : '') + '</button>';
+    const askedN = controlData && Array.isArray(controlData.runs)
+      ? controlData.runs.filter(r => r.status === "asked" || (RUN_ACTIVE.includes(r.status) && (r.question || (r.monitor && r.monitor.questions && r.monitor.questions.length)))).length : 0;
+    let h = '<div class="side-group first">Работа</div>' +
+      item("today", "", ICON_TODAY + "Сегодня", cnt(S.tasks) || "") +
+      item("all", "", ICON_LIST + "Все задачи", cnt(S.tasks)) +
+      item("board", "", ICON_BOARD + "Доска", "") +
+      item("overview", "", ICON_GRID + "Обзор проектов", "");
+    h += '<div class="side-group">ИИ и Оркестр</div>' +
+      item("control", "", ICON_CONTROL + "Управление", askedN || "", "", askedN ? "warn" : "") +
+      item("usage", "", ICON_USAGE + "Лимиты", "");
     if (OWNER && S.chat_enabled) h += item("chat", "", MSG + "Чаты", "");
     h += '<div class="side-group">Подборки</div>';
-    QUICK.forEach(([id, label]) => { h += item("q", id, label, cnt(listFor({view: "q", id})) || ""); });
+    QUICK.forEach(([id, label]) => {
+      const n = cnt(listFor({view: "q", id})) || "";
+      const ncls = n && id === "late" ? "late" : n && id === "check" ? "warn" : "";
+      h += item("q", id, label, n, "", ncls);
+    });
     h += '<div class="side-group">Проекты</div>';
     areas().forEach(a => {
       h += item("a", a.id, esc(a.name) + (a.closed ? LOCK : ""), cnt(listFor({view: "a", id: a.id})) || "");
@@ -378,6 +395,9 @@
         h += item("p", p.id, esc(p.name) + icons(a, p), cnt(listFor({view: "p", id: p.id})) || "", "sub" + (p.paused ? " paused" : ""));
       });
     });
+    h += '<div class="side-group">Система</div>' +
+      item("log", "", ICON_LOG + "Журнал", "") +
+      item("people", "", ICON_PEOPLE + "Участники", "");
     $("side").innerHTML = h + (window.PultDesign ? window.PultDesign.picker() : "");
   }
 
@@ -422,11 +442,120 @@
     const extra = (t.run && runLive(t.run.status) ? " · сессия ИИ: " + RUN_RU[t.run.status] : t.prompt ? " · сообщение для ИИ" : "") +
       (t.checklist && t.checklist.length ? " · шаги " + t.checklist.filter(c => c.on).length + "/" + t.checklist.length : "") +
       (t.files ? " · " + t.files + " " + plural(t.files, "вложение", "вложения", "вложений") : "");
-    return '<button class="trow' + (t.key === openKey ? " on" : "") + '" type="button" data-task="' + esc(t.key) + '"><span class="tid">' + hl(t.key, ts) + '</span>' +
+    const can = canEdit(t.project);
+    const canRun = can && S.me && S.me.kind === "person" && myModels().length && !(t.run && runLive(t.run.status));
+    const qacts = (can && isOpen(t) ? '<button class="trow-qbtn" type="button" data-qdone="' + esc(t.key) + '" title="Отметить готовой" aria-label="Отметить готовой ' + esc(t.key) + '">✓</button>' : "") +
+      (canRun ? '<button class="trow-qbtn primary" type="button" data-qrun="' + esc(t.key) + '" title="Выполнить ИИ" aria-label="Выполнить ИИ ' + esc(t.key) + '">▶</button>' : "");
+    return '<div class="trow' + (t.key === openKey ? " on" : "") + '" role="button" tabindex="0" data-task="' + esc(t.key) + '"><span class="tid"><i class="lamp ' + lampOf(t) + '"></i>' + hl(t.key, ts) + '</span>' +
       '<span class="tt"><span class="t">' + hl(t.title, ts) + '</span><span class="meta">' + hl(where + (st ? " · " + st : ""), ts) + esc(extra) + '</span></span>' +
-      '<span class="dslot">' + dateChip(t) + '</span>' + av(t.holder) + '</button>';
+      (qacts ? '<span class="trow-quick">' + qacts + '</span>' : '') +
+      '<span class="dslot">' + dateChip(t) + '</span>' + av(t.holder) + '</div>';
   }
   const group = (k, label, items, ts) => '<section class="group" data-group="' + k + '"><div class="gtitle"><i class="lamp ' + k + '"></i>' + esc(label) + '<span class="n">' + items.length + '</span></div>' + items.map(t => trow(t, ts)).join("") + '</section>';
+  function listFiltersHTML(list) {
+    const open = list.filter(isOpen);
+    const cntSt = s => s === "plan" ? open.filter(t => t.status === "next" || t.status === "inbox").length : open.filter(t => t.status === s).length;
+    const holders = [...new Set(list.filter(isOpen).map(t => t.holder).filter(Boolean))].sort((a, b) => actorName(a).localeCompare(actorName(b), "ru"));
+    const stChip = (id, label, n) => '<button type="button" class="fchip' + (listStatus === id ? " on" : "") + '" data-fstatus="' + id + '" aria-pressed="' + (listStatus === id) + '">' + esc(label) + (n !== undefined ? ' <b>' + n + '</b>' : '') + '</button>';
+    const hChip = (id, label) => '<button type="button" class="fchip' + (listHolder === id ? " on" : "") + '" data-fholder="' + esc(id) + '" aria-pressed="' + (listHolder === id) + '">' + (id ? av(id) : '') + esc(label) + '</button>';
+    return '<div class="list-filters" role="region" aria-label="Быстрые фильтры">' +
+      stChip("", "Все", open.length) +
+      stChip("doing", "В работе", cntSt("doing")) +
+      stChip("plan", "План", cntSt("plan")) +
+      stChip("wait", "Ожидания", cntSt("wait")) +
+      (holders.length > 1 ? '<span class="fsep"></span>' + hChip("", "Все") + holders.slice(0, 6).map(id => hChip(id, actorName(id))).join("") : '') +
+    '</div>';
+  }
+  function applyListFilters(items) {
+    return items.filter(t => {
+      if (listStatus === "plan" && t.status !== "next" && t.status !== "inbox") return false;
+      if (listStatus && listStatus !== "plan" && t.status !== listStatus) return false;
+      if (listHolder && t.holder !== listHolder) return false;
+      return true;
+    });
+  }
+  function bestQuotaRows(usageData) {
+    if (!usageData || !Array.isArray(usageData.sources) || !window.PultQuotaMatrix) return [];
+    const now = Date.now();
+    const list = window.PultQuotaMatrix.rows(usageData.sources, "week", now);
+    return list.map(row => {
+      const w5 = row.cells.short.find(w => w.fresh && w.remaining !== null);
+      const w7 = row.cells.week.find(w => w.fresh && w.remaining !== null);
+      const pick = w5 || w7 || row.cells.month.find(w => w.fresh && w.remaining !== null);
+      return pick ? {label: row.label, win: w5 ? "5ч" : w7 ? "нед" : "мес", pct: Math.round(pick.remaining), reset: pick.reset.text, tone: pick.tone, approx: pick.approximate} : null;
+    }).filter(Boolean).sort((a, b) => b.pct - a.pct);
+  }
+  function freeModelHint() {
+    const rows = bestQuotaRows(todayUsage);
+    if (!rows.length) return "";
+    const top = rows[0];
+    return '<span class="free-hint" title="По последнему свежему замеру лимитов">Свободнее: <b>' + esc(top.label) + ' ' + (top.approx ? '≈' : '') + top.pct + '%</b> (' + esc(top.win) + ')</span>';
+  }
+  function renderTodayQuota(usageData) {
+    const rows = bestQuotaRows(usageData);
+    if (!usageData) return '<section class="today-panel"><div class="today-phead"><h2>Свободные лимиты</h2><button type="button" class="linkbtn" data-nav="usage">Все окна →</button></div><p class="muted">Читаю замеры…</p></section>';
+    if (!rows.length) return '<section class="today-panel"><div class="today-phead"><h2>Свободные лимиты</h2><button type="button" class="linkbtn" data-nav="usage">Открыть →</button></div><p class="muted">Свежих замеров пока нет.</p></section>';
+    return '<section class="today-panel"><div class="today-phead"><h2>Свободные лимиты</h2><button type="button" class="linkbtn" data-nav="usage">Все окна →</button></div>' +
+      '<div class="today-qlist">' + rows.slice(0, 4).map(r =>
+        '<div class="today-qrow"><div class="today-qtop"><span><b>' + esc(r.label) + '</b> <span class="muted">(' + esc(r.win) + ', ' + esc(r.reset) + ')</span></span><span class="mono qtone-' + esc(r.tone) + '">' + (r.approx ? '≈' : '') + r.pct + '%</span></div>' +
+        '<div class="today-qbar"><i class="qtone-' + esc(r.tone) + '" style="width:' + Math.max(3, r.pct) + '%"></i></div></div>'
+      ).join("") + '</div></section>';
+  }
+  function renderTodayQuestions(ctrl) {
+    if (!ctrl) return '<section class="today-panel"><div class="today-phead"><h2>Вопросы от ИИ</h2><button type="button" class="linkbtn" data-nav="control">Управление →</button></div><p class="muted">Проверяю активные сессии…</p></section>';
+    const questions = r => [...new Set([r.question, ...(r.monitor?.questions || []).map(q => q.text)].filter(Boolean))];
+    const asked = (ctrl.runs || []).filter(r => r.status === "asked" || (RUN_ACTIVE.includes(r.status) && questions(r).length > 0));
+    if (!asked.length) {
+      const activeN = (ctrl.runs || []).filter(r => RUN_ACTIVE.includes(r.status)).length;
+      return '<section class="today-panel today-calm"><div class="today-phead"><h2>Вопросы от ИИ</h2><button type="button" class="linkbtn" data-nav="control">Управление →</button></div>' +
+        '<p class="muted">Вопросов от исполнителей сейчас нет.' + (activeN ? ' В работе сессий: ' + activeN + '.' : '') + '</p></section>';
+    }
+    return '<div class="today-qstack">' + asked.slice(0, 3).map(r => {
+      const qs = questions(r), acts = r.actions || [];
+      const act = acts.includes("message") ? "message" : acts.includes("continue") ? "continue" : acts[0] || "";
+      return '<section class="today-panel today-asked"><div class="today-phead"><div class="today-qtitle"><button class="linkbtn" type="button" data-task="' + esc(r.task) + '">' + esc(r.task) + '</button> <b>' + esc(r.title) + '</b></div><span class="pill wait">ждёт ответа</span></div>' +
+        '<p class="today-qtext">' + esc(qs[0] || "Исполнитель ждёт ответа") + '</p>' +
+        (act ? '<form class="today-reply" data-control-form="' + r.id + '"><input type="hidden" name="action" value="' + esc(act) + '"><input class="inp" name="text" maxlength="4000" placeholder="Быстрый ответ исполнителю…" autocomplete="off" aria-label="Ответ исполнителю"><button class="btn primary small" type="submit">Ответить</button><p class="hint" role="status"></p></form>'
+          : '<button class="btn small" type="button" data-nav="control">Открыть в Управлении</button>') +
+      '</section>';
+    }).join("") + '</div>';
+  }
+  function renderToday() {
+    const seq = ++todaySeq;
+    const list = S.tasks, ts = terms(query);
+    const lateN = list.filter(isLate).length, checkN = list.filter(isCheck).length, doingN = list.filter(t => t.status === "doing").length;
+    const paint = () => {
+      if (route.view !== "today") return;
+      const found = applyListFilters(ts.length ? list.filter(t => matches(t, ts)) : list);
+      let body = "", shown = 0;
+      OPEN_GROUPS.forEach(([k, label]) => {
+        const items = found.filter(t => t.status === k).sort(byBoard);
+        if (!items.length) return;
+        shown += items.length;
+        body += group(k, label, items, ts);
+      });
+      const h = '<header class="mhead"><div class="crumbs">Командный центр</div><h1>Сегодня в Пульте</h1><p>В работе ' + doingN +
+        (lateN ? ' · <button type="button" class="linkbtn" data-nav="q:late">просрочено ' + lateN + '</button>' : '') +
+        (checkN ? ' · <button type="button" class="linkbtn" data-nav="q:check">пора проверить ' + checkN + '</button>' : '') + '</p></header>';
+      const grid = '<div class="today-grid">' + renderTodayQuestions(controlData) + renderTodayQuota(todayUsage) + '</div>';
+      const qbar = ts.length ? '<div class="qbar"><span>Найдено ' + shown + ' по запросу «' + esc(query.trim()) + '»</span><button class="linkbtn" type="button" data-reset>Сбросить поиск</button></div>' : '';
+      $("main").innerHTML = h + grid + qbar + (S.projects.length ? listFiltersHTML(list) : "") + (shown ? body : '<p class="empty-main">По текущему фильтру открытых задач нет.</p>');
+    };
+    paint();
+    Promise.all([
+      api("GET", "/api/control-center").catch(() => null),
+      api("GET", "/api/usage").catch(() => null)
+    ]).then(([ctrl, usage]) => {
+      if (seq !== todaySeq) return;
+      if (ctrl) { controlData = ctrl; renderSide(); }
+      if (usage) todayUsage = usage;
+      if (route.view === "today") {
+        const active = document.activeElement;
+        if (active && $("main").contains(active) && /INPUT|TEXTAREA/.test(active.tagName)) return;
+        paint();
+      }
+    });
+  }
   function queueSummary(list) {
     const n = status => list.filter(t => t.status === status).length;
     return '<div class="queue-summary" aria-label="Состояние очереди">' +
@@ -463,6 +592,7 @@
       }
       return;
     }
+    if (route.view === "today") { renderToday(); return; }
     if (route.view === "control") { renderControl(); return; }
     if (route.view === "usage") { window.PultUsagePage.mount(main, {api, esc, stamp, actorName}); return; }
     if (route.view === "people") { renderPeople(); return; }
@@ -470,7 +600,8 @@
     if (route.view === "log") { renderLog(); return; }
     if (route.view === "board") { renderBoard(); return; }
     const list = listFor(route), ts = terms(query);
-    const found = ts.length ? list.filter(t => matches(t, ts)) : list;
+    const searched = ts.length ? list.filter(t => matches(t, ts)) : list;
+    const found = applyListFilters(searched);
     let body = "", shown = 0;
     OPEN_GROUPS.forEach(([k, label]) => {
       const items = found.filter(t => t.status === k).sort(byBoard);
@@ -491,7 +622,7 @@
     if (!shown) body = ts.length
       ? '<p class="empty-main">Ничего не нашлось. Поиск смотрит в номер задачи, название, раздел и проект, следующий шаг, поле «ждём» и имя того, кто держит задачу.</p>'
       : !S.projects.length ? noAccess() : '<p class="empty-main">Здесь пока нет открытых задач.</p>';
-    main.innerHTML = h + (S.projects.length ? queueSummary(found) : "") + body + more;
+    main.innerHTML = h + (S.projects.length ? queueSummary(searched) + listFiltersHTML(searched) : "") + body + more;
   }
 
   function controlHead() {
@@ -618,7 +749,7 @@
       note.textContent=action === "continue" ? "Принята заявка #" + result.run.id + ". Исполнение зависит от связи с ПК." : action === "dismiss" ? "Заявка снята." : action === "stop" ? (result.run.status === "cancelled" ? "Заявка отменена до запуска." : "Остановка запрошена. Ожидается подтверждение исполнителя.") : "Команда принята. Ожидается подтверждение исполнителя.";
       form.elements.text.value=""; etag=null;
       toast(note.textContent);
-      button.blur(); renderControl();
+      button.blur(); if (route.view === "today") renderToday(); else renderControl();
     } catch(e) {note.textContent=e.message;} finally {button.disabled=false;}
   });
 
@@ -1267,6 +1398,12 @@
       if (waitEdit === key && canEdit(r.task.project)) mode = "edit";
       waitEdit = null;
       renderCard();
+      if (!todayUsage && S.me && S.me.kind === "person" && myModels().length) {
+        api("GET", "/api/usage").then(u => {
+          todayUsage = u;
+          if (card && card.task.key === key && mode === "view" && !$("drawer").hidden) renderCard();
+        }, () => {});
+      }
       const w = mode === "edit" && $("drawer").querySelector('input[name="wait"]');
       if (w) { w.focus(); toast("Запишите, чего ждём, и дату проверки"); }
       const x = !w && $("drawer").querySelector("[data-close]");
@@ -1309,7 +1446,7 @@
       : '<span class="pill ' + t.status + '"><i class="lamp ' + t.status + '"></i>' + STATUS[t.status] + '</span>';
     const who = t.holder ? ACT[t.holder] : null;
     let f = '<dl class="fields">';
-    f += '<dt>Статус</dt><dd>' + statusbar + (isLate(t) ? '<span class="pill late">просрочено</span>' : "") + '</dd>';
+    if (isLate(t)) f += '<dt>Статус</dt><dd><span class="pill late">просрочено</span></dd>';
     f += '<dt>Держит</dt><dd>' + (t.holder ? av(t.holder) + '<span>' + esc(actorName(t.holder)) + '</span><span class="muted">' + (who && who.kind === "model" ? "модель" : "человек") + (who && who.note ? ", " + esc(who.note) : "") + '</span>' : '<span class="muted">никто, задача свободна</span>') + '</dd>';
     if (t.wait) f += '<dt>Ждём</dt><dd>' + linkify(t.wait) + (t.check ? '<span class="chipdate' + (isCheck(t) ? " check" : "") + '">проверить ' + ddmm(t.check) + '</span>' : "") + '</dd>';
     else if (t.check) f += '<dt>Проверить</dt><dd><span class="chipdate' + (isCheck(t) ? " check" : "") + '">' + ddmm(t.check) + '</span></dd>';
@@ -1328,10 +1465,11 @@
     const live = card.runs && card.runs[0] && RUN_ACTIVE.includes(card.runs[0].status);
     const nextExecutor = myModels().find(m => m.id === t.holder);
     const runBtn = S.me.kind === "person" && myModels().length && !live ? '<button class="btn primary" type="button" data-run>Выполнить' + (nextExecutor ? ': ' + esc(nextExecutor.name) : '') + '</button>' : "";
+    const freeHint = runBtn ? freeModelHint() : "";
     const chatBtn = OWNER && S.chat_enabled ? '<button class="btn" type="button" data-open-chat-task="' + esc(t.key) + '" data-open-chat-session="' + esc((card.runs && card.runs[0] && card.runs[0].session) || "") + '">Открыть в чате</button>' : "";
     const acts = can
       ? '<div class="actions">' + runBtn + chatBtn + (t.holder !== S.me.id ? '<button class="btn' + (runBtn ? "" : " primary") + '" type="button" data-take>Взять себе</button>' : "") +
-        '<button class="btn" type="button" data-pass aria-expanded="' + passOpen + '">Передать</button><button class="btn" type="button" data-edit>Изменить</button><button class="btn" type="button" data-copy>Ссылка</button></div>' + pass
+        '<button class="btn" type="button" data-pass aria-expanded="' + passOpen + '">Передать</button><button class="btn" type="button" data-edit>Изменить</button><button class="btn" type="button" data-copy>Ссылка</button>' + freeHint + '</div>' + pass
       : '<div class="actions">' + chatBtn + '<button class="btn" type="button" data-copy>Ссылка</button><span class="muted">Только чтение: права править задачи этого проекта у вас нет.</span></div>';
     const ask = t.prompt ? '<section class="ask"><h3 class="subhead">' + MSG + 'Сообщение для ИИ' + (can ? '<button class="linkbtn" type="button" data-askclear>убрать</button>' : "") + '</h3><p class="notes">' + linkify(t.prompt) + '</p></section>' : "";
     const notes = t.notes ? '<section class="task-description"><h3 class="subhead">Описание</h3><p class="notes">' + linkify(t.notes) + '</p></section>' : "";
@@ -1347,12 +1485,13 @@
     const focusText = t.status === "wait" && t.wait ? t.wait : t.next;
     const focusTitle = !isOpen(t) ? "Итог" : t.status === "wait" && t.wait ? "Чего ждём" : "Следующий шаг";
     const focus = '<section class="task-focus" data-status="'+esc(t.status)+'"><h3>'+focusTitle+'</h3><p>'+(focusText ? linkify(focusText) : 'Следующий шаг пока не указан.')+'</p></section>';
-    const glance = '<div class="task-glance"><span class="pill '+esc(t.status)+'">'+esc(STATUS[t.status])+'</span><span>'+esc(actorName(t.holder) || 'Никто не назначен')+'</span>'+(t.due ? '<span class="chipdate'+(isLate(t) ? ' late' : '')+'">до '+ddmm(t.due)+'</span>' : '')+'</div>';
+    const glance = '<div class="task-glance">' + (can ? statusbar : '<span class="pill '+esc(t.status)+'">'+esc(STATUS[t.status])+'</span>') + '<span>'+esc(actorName(t.holder) || 'Никто не назначен')+'</span>'+(t.due ? '<span class="chipdate'+(isLate(t) ? ' late' : '')+'">до '+ddmm(t.due)+'</span>' : '')+'</div>';
     const rights = can && S.owner && S.me.kind === "person" ?
       '<details class="task-meta owner-card-rights" data-owner-rights-task="' + esc(t.key) +
       '"><summary>Права модели по карточке</summary><div data-owner-rights-panel></div></details>' : "";
     return drawerHead(t.key) + '<div class="task"><div class="task-top"><div class="crumbs">' + (a ? esc(a.name) + ' › ' : "") + esc(p ? p.name : t.project) + '</div><h2>' + esc(t.title) + '</h2>'+glance+'</div>' +
-      focus + acts + rights + ask + steps + notes + '<div class="task-files">'+filesHTML(can)+'</div><details class="task-meta" open><summary>О задаче и статусе</summary>'+ f + '</details>' + runsHTML(t, can) + '<section class="task-journal"><h3 class="subhead">Журнал</h3>' + comment + '</section>' + jr + '</div>';
+      '<div class="task-cols"><div class="task-main">' + focus + acts + rights + ask + steps + notes + '<div class="task-files">'+filesHTML(can)+'</div></div>' +
+      '<div class="task-side"><details class="task-meta" open><summary>О задаче и статусе</summary>'+ f + '</details>' + runsHTML(t, can) + '<section class="task-journal"><h3 class="subhead">Журнал</h3>' + comment + jr + '</section></div></div></div>';
   }
 
   function stepRow(c) {
@@ -1504,7 +1643,7 @@
       else if (k === "session" && v) chatSession = v;
       else if ((k === "q" || k === "a" || k === "p") && v) r = {view: k, id: v};
       else if (k === "board") r = {view: k, id: v};
-      else if (k === "overview" || k === "all" || k === "log" || k === "people" || k === "control" || k === "usage" || k === "chat") r = {view: k};
+      else if (k === "today" || k === "overview" || k === "all" || k === "log" || k === "people" || k === "control" || k === "usage" || k === "chat") r = {view: k};
     });
     if (r && r.view === "chat") {
       if (chatTask) r.task = chatTask;
@@ -1528,11 +1667,13 @@
   function onHash() {
     if (!S || gate) return;
     const {r, t, u} = parseHash();
+    const prevScope = route.view + ":" + (route.id || "");
     if (r) route = r;
     else if (t && t !== "new") {
       const task = S.tasks.find(x => x.key === normKey(t));
       route = task ? {view: "p", id: task.project} : {view: "all"};
     } else route = {view: "all"};
+    if (prevScope !== route.view + ":" + (route.id || "")) { listStatus = ""; listHolder = ""; }
     if (route.view !== "all" && route.view !== "q" && route.view !== "a" && route.view !== "p") showAllClosed = false;
     if (aiEdit && aiEdit !== scopeKey(route)) aiEdit = null;
     renderSide();
@@ -1573,9 +1714,15 @@
 
   // ---------- события ----------
 
-  const CLICKS = "[data-nav],[data-task],[data-open-chat-task],[data-close],[data-reset],[data-more-closed],[data-status],[data-take],[data-pass],[data-holder],[data-edit],[data-cancel],[data-step],[data-copy],[data-del],[data-addrow],[data-rmrow],[data-aiedit],[data-aicancel],[data-run],[data-askonly],[data-askclear],[data-runstop],[data-tglink],[data-tgunlink],[data-logactor],[data-new],[data-me],[data-logout]," +
+  const CLICKS = "[data-nav],[data-qdone],[data-qrun],[data-fstatus],[data-fholder],[data-task],[data-open-chat-task],[data-close],[data-reset],[data-more-closed],[data-status],[data-take],[data-pass],[data-holder],[data-edit],[data-cancel],[data-step],[data-copy],[data-del],[data-addrow],[data-rmrow],[data-aiedit],[data-aicancel],[data-run],[data-askonly],[data-askclear],[data-runstop],[data-tglink],[data-tgunlink],[data-logactor],[data-new],[data-me],[data-logout]," +
     "[data-person],[data-pnew],[data-ungrant],[data-role],[data-revoke-key],[data-revoke-invite],[data-copy-secret],[data-pedit],[data-active],[data-addgrant],[data-board],[data-attach],[data-fdel],[data-layout]";
 
+  document.addEventListener("keydown", ev => {
+    if ((ev.key === "Enter" || ev.key === " ") && ev.target && ev.target.classList && ev.target.classList.contains("trow") && ev.target.dataset.task) {
+      ev.preventDefault();
+      location.hash = hashFor(route, ev.target.dataset.task);
+    }
+  });
   document.addEventListener("click", ev => {
     if (suppressClick > Date.now()) { suppressClick = 0; ev.preventDefault(); return; }  // щелчок в конце перетаскивания
     if (ev.target === $("scrim")) { closeTask(); return; }
@@ -1602,6 +1749,24 @@
         if (card && card.task.key === r.task.key) { card.task = r.task; reloadCard(); }
         toast("Вложение удалено");
       }, e => { el.disabled = false; toast(e.message, true); });
+    } else if (d.fstatus !== undefined) {
+      listStatus = d.fstatus; renderMain();
+    } else if (d.fholder !== undefined) {
+      listHolder = d.fholder; renderMain();
+    } else if (d.qdone !== undefined) {
+      ev.stopPropagation();
+      const t = S.tasks.find(x => x.key === d.qdone);
+      if (!t || !canEdit(t.project)) return;
+      el.disabled = true;
+      api("PATCH", "/api/task/" + encodeURIComponent(t.key), {status: "done", base_version: t.version}).then(r => {
+        applyTask(r.task);
+        toast(t.key + " отмечена готовой");
+      }, e => { el.disabled = false; toast(e.message, true); });
+    } else if (d.qrun !== undefined) {
+      ev.stopPropagation();
+      const key = d.qrun;
+      location.hash = hashFor(route, key);
+      setTimeout(() => { if (card && card.task.key === key && canEdit(card.task.project)) { mode = "run"; renderCard(); } }, 220);
     } else if (d.nav !== undefined) {
       const [view, id] = d.nav.split(":");
       showAllClosed = false;
