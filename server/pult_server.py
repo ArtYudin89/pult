@@ -2765,6 +2765,7 @@ CONTENT_TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset
 PAGES = {"/": "index.html", "/login": "login.html"}
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; "
        "connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+INDEX_CSP = CSP + "; frame-src 'self'"
 CHAT_UI_CSP = CSP.replace("frame-ancestors 'none'", "frame-ancestors 'self'")
 
 
@@ -2779,8 +2780,9 @@ def load_static(root):
             rel = os.path.relpath(full, root).replace(os.sep, "/")
             with open(full, "rb") as f:
                 body = f.read()
+            csp_tag = b"\0" + INDEX_CSP.encode("ascii") if rel == "index.html" else b""
             files[rel] = {"body": body, "type": CONTENT_TYPES[ext],
-                          "etag": '"' + hashlib.sha256(body).hexdigest()[:20] + '"',
+                          "etag": '"' + hashlib.sha256(body + csp_tag).hexdigest()[:20] + '"',
                           "cache": "public, max-age=2592000" if ext == ".woff2" else "no-cache"}
     return files
 
@@ -2889,11 +2891,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not f:
             self.send_plain(404, "нет такой страницы")
             return
+        page_csp = INDEX_CSP if name == "index.html" else CSP
         if self.headers.get("If-None-Match") == f["etag"]:
             self.send_response(304)
             self.send_header("ETag", f["etag"])
             self.send_header("Cache-Control", f["cache"])
             self.send_header("Content-Length", "0")
+            self.common_headers(page_csp)
             self.end_headers()
             return
         self.send_response(200)
@@ -2901,7 +2905,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(f["body"])))
         self.send_header("ETag", f["etag"])
         self.send_header("Cache-Control", f["cache"])
-        self.common_headers(CSP + "; frame-src 'self'" if name == "index.html" else CSP)
+        self.common_headers(page_csp)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(f["body"])
