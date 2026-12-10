@@ -1512,6 +1512,12 @@ class DB:
                         actions.append("stop")
                         if snap and r["status"] in ("started", "working", "blocked"):
                             actions += ["message", "checkpoint", "pause", "resume"]
+                        if r["status"] != "queued" and (not runner.get("online") or r["stop_requested"]):
+                            actions.append("dismiss")
+                    elif r["status"] == "asked":
+                        if not busy:
+                            actions.append("continue")
+                        actions.append("dismiss")
                     elif not busy:
                         actions.append("continue")
                 d = {k: r[k] for k in ("id", "status", "created_at", "updated_at", "model", "effort",
@@ -1580,6 +1586,8 @@ class DB:
                 return self.reply_run(principal, r["id"], body)
             if action == "stop":
                 return self.stop_run(principal, r["id"])
+            if action == "dismiss":
+                return self.dismiss_run(principal, r["id"])
             if action in ("message", "checkpoint", "pause", "resume"):
                 return self.orchestra_control(principal, r["id"], dict(body, kind=action))
             raise ApiError(400, "неизвестное действие управления")
@@ -1718,6 +1726,25 @@ class DB:
             task = c.execute("SELECT * FROM tasks WHERE id = ?", (r["task_id"],)).fetchone()
             if task:
                 self._journal(c, actor, actor.get("via"), "run", task=task, changes=[line])
+            self.bump(c)
+            return {"run": self.run_dict(self._run_row(c, r["id"]))}
+
+    def dismiss_run(self, actor, run_id):
+        """Принудительно закрыть зависшую заявку (asked / без связи с раннером) прямо на сервере."""
+        with self.tx() as c:
+            r = self._run_row(c, run_id)
+            ex = c.execute("SELECT owner_id FROM actors WHERE id = ?", (r["executor"],)).fetchone()
+            if actor.get("kind") != "person" or not (actor["id"] in (r["requested_by"], ex and ex["owner_id"])
+                                                     or self.is_owner(c, actor["id"])):
+                raise ApiError(403, "снять заявку может тот, кто её запустил, или хозяин модели")
+            if r["status"] not in (*RUN_ACTIVE, "asked"):
+                raise ApiError(409, f"сессия уже {RUN_RU[r['status']]}")
+            stamp = now_iso()
+            c.execute("UPDATE runs SET status = 'stopped', finished_at = ?, updated_at = ?, reason = ? "
+                      "WHERE id = ?", (stamp, stamp, "снято владельцем", r["id"]))
+            task = c.execute("SELECT * FROM tasks WHERE id = ?", (r["task_id"],)).fetchone()
+            if task:
+                self._journal(c, actor, actor.get("via"), "run", task=task, changes=["Заявка ИИ снята принудительно"])
             self.bump(c)
             return {"run": self.run_dict(self._run_row(c, r["id"]))}
 

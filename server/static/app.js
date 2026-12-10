@@ -446,9 +446,17 @@
     if (!S) return;
     if (route.view === "chat") {
       if (chat) {
-        if (!main.querySelector(".chat-frame")) {
+        const qs = new URLSearchParams();
+        if (route.task) qs.set("task", route.task);
+        if (route.session) qs.set("session", route.session);
+        const src = "/chat-ui/" + (qs.toString() ? "?" + qs.toString() : "");
+        const existing = main.querySelector(".chat-frame");
+        if (!existing) {
           main.innerHTML = '<p class="chat-source"><a href="https://github.com/ArtYudin89/orchestra-chat" target="_blank" rel="noopener noreferrer">Исходный код orchestra-chat · GPL v3</a></p>' +
-            '<iframe class="chat-frame" src="/chat-ui/" title="Чаты оркестра"></iframe>';
+            '<iframe class="chat-frame" src="' + esc(src) + '" data-src="' + esc(src) + '" title="Чаты оркестра"></iframe>';
+        } else if (existing.dataset.src !== src) {
+          existing.dataset.src = src;
+          existing.src = src;
         }
       } else {
         main.innerHTML = '<p class="empty-main">' + (OWNER ? 'Интерфейс чата не настроен.' : 'Чаты доступны владельцу Пульта.') + '</p>';
@@ -566,11 +574,12 @@
       const rows = list => list.map(r => {
         const origins = {request:"заявка",task:"карточка",project:"проект",area:"раздел",pult:"настройки Пульта",configured:"настройки координатора",registry:"настройки участника",legacy_request:"прежняя заявка; исходный уровень не сохранён"};
         const sources = r.profile_sources || {};
-        const labels = {message: "Передать уточнение", continue: "Продолжить новой заявкой", checkpoint: "Сохранить состояние", stop: r.status === "queued" ? "Отменить заявку" : "Остановить", pause: "Пауза", resume: "Снять паузу"};
+        const labels = {message: "Передать уточнение", continue: "Продолжить новой заявкой", checkpoint: "Сохранить состояние", stop: r.status === "queued" ? "Отменить заявку" : "Остановить", dismiss: "Снять заявку", pause: "Пауза", resume: "Снять паузу"};
         const actions = r.actions || [], runner = r.runner || {};
-        const ordered = actions.slice().sort((a,b) => ["message","continue","checkpoint","pause","resume","stop"].indexOf(a) - ["message","continue","checkpoint","pause","resume","stop"].indexOf(b));
+        const ordered = actions.slice().sort((a,b) => ["message","continue","checkpoint","pause","resume","stop","dismiss"].indexOf(a) - ["message","continue","checkpoint","pause","resume","stop","dismiss"].indexOf(b));
         const options = ordered.map(a => '<option value="' + a + '">' + labels[a] + '</option>').join("");
-        return '<article class="control-card" data-run-state="' + esc(r.status) + '"><div class="control-top"><button class="linkbtn" data-task="' + esc(r.task) + '">' + esc(r.task) + '</button><span class="pill run-' + esc(r.status) + '">' + esc(RUN_RU[r.status] || r.status) + '</span><span class="hint">#' + r.id + '</span></div><h2>' + esc(r.title) + '</h2><p class="control-profile">' + esc(r.executor_name) + ' · ' + esc(r.model || "модель не указана") + ' · ' + esc(r.effort || "усилие не указано") + '</p><p class="control-health ' + (runner.online ? "online" : "offline") + '">' + (runner.online ? "Исполнитель на связи" : "Нет свежей связи с исполнителем") + (runner.seen ? ' · ' + esc(stamp(runner.seen)) : " · ещё не подключался") + '</p>' +
+        const chatBtn = OWNER && S.chat_enabled ? '<button class="btn small" type="button" data-open-chat-task="' + esc(r.task) + '" data-open-chat-session="' + esc(r.session || "") + '">Открыть в чате</button>' : "";
+        return '<article class="control-card" data-run-state="' + esc(r.status) + '"><div class="control-top"><button class="linkbtn" data-task="' + esc(r.task) + '">' + esc(r.task) + '</button><span class="pill run-' + esc(r.status) + '">' + esc(RUN_RU[r.status] || r.status) + '</span><span class="hint">#' + r.id + '</span>' + chatBtn + '</div><h2>' + esc(r.title) + '</h2><p class="control-profile">' + esc(r.executor_name) + ' · ' + esc(r.model || "модель не указана") + ' · ' + esc(r.effort || "усилие не указано") + '</p><p class="control-health ' + (runner.online ? "online" : "offline") + '">' + (runner.online ? "Исполнитель на связи" : "Нет свежей связи с исполнителем") + (runner.seen ? ' · ' + esc(stamp(runner.seen)) : " · ещё не подключался") + '</p>' +
           '<details class="control-details" data-control-details="run-'+r.id+'"><summary>Участники, параметры и связь</summary><p class="hint">Источник модели: '+esc(origins[sources.model] || "не сохранён")+' · усилия: '+esc(origins[sources.effort] || "не сохранён")+'</p>' +
           (runner.host ? '<p class="hint">Хост · '+esc(runner.host)+'</p>' : "") + controlGroupDetails(r) +
           (r.snapshot_at ? '<p class="hint">Состояние группы: ' + esc(r.phase || "неизвестно") + ' · снимок ' + esc(stamp(r.snapshot_at)) + '</p>' : "") +
@@ -602,11 +611,11 @@
     ev.preventDefault();
     const action=form.elements.action.value, text=form.elements.text.value.trim(), note=form.querySelector('[role="status"]'), button=form.querySelector('button');
     if ((action === "continue" || action === "message") && !text) { note.textContent="Введите поручение или ответ."; return; }
-    if ((action === "stop" || action === "pause") && !confirm(action === "stop" ? "Остановить только эту заявку?" : "Приостановить эту группу?")) return;
+    if ((action === "stop" || action === "pause" || action === "dismiss") && !confirm(action === "dismiss" ? "Принудительно закрыть эту заявку?" : action === "stop" ? "Остановить только эту заявку?" : "Приостановить эту группу?")) return;
     button.disabled=true;
     try {
       const result=await api("POST", "/api/control-center/run/" + form.dataset.controlForm, {action, text, message:text});
-      note.textContent=action === "continue" ? "Принята заявка #" + result.run.id + ". Исполнение зависит от связи с ПК." : action === "stop" ? (result.run.status === "cancelled" ? "Заявка отменена до запуска." : "Остановка запрошена. Ожидается подтверждение исполнителя.") : "Команда принята. Ожидается подтверждение исполнителя.";
+      note.textContent=action === "continue" ? "Принята заявка #" + result.run.id + ". Исполнение зависит от связи с ПК." : action === "dismiss" ? "Заявка снята." : action === "stop" ? (result.run.status === "cancelled" ? "Заявка отменена до запуска." : "Остановка запрошена. Ожидается подтверждение исполнителя.") : "Команда принята. Ожидается подтверждение исполнителя.";
       form.elements.text.value=""; etag=null;
       toast(note.textContent);
       button.blur(); renderControl();
@@ -1319,10 +1328,11 @@
     const live = card.runs && card.runs[0] && RUN_ACTIVE.includes(card.runs[0].status);
     const nextExecutor = myModels().find(m => m.id === t.holder);
     const runBtn = S.me.kind === "person" && myModels().length && !live ? '<button class="btn primary" type="button" data-run>Выполнить' + (nextExecutor ? ': ' + esc(nextExecutor.name) : '') + '</button>' : "";
+    const chatBtn = OWNER && S.chat_enabled ? '<button class="btn" type="button" data-open-chat-task="' + esc(t.key) + '" data-open-chat-session="' + esc((card.runs && card.runs[0] && card.runs[0].session) || "") + '">Открыть в чате</button>' : "";
     const acts = can
-      ? '<div class="actions">' + runBtn + (t.holder !== S.me.id ? '<button class="btn' + (runBtn ? "" : " primary") + '" type="button" data-take>Взять себе</button>' : "") +
+      ? '<div class="actions">' + runBtn + chatBtn + (t.holder !== S.me.id ? '<button class="btn' + (runBtn ? "" : " primary") + '" type="button" data-take>Взять себе</button>' : "") +
         '<button class="btn" type="button" data-pass aria-expanded="' + passOpen + '">Передать</button><button class="btn" type="button" data-edit>Изменить</button><button class="btn" type="button" data-copy>Ссылка</button></div>' + pass
-      : '<div class="actions"><button class="btn" type="button" data-copy>Ссылка</button><span class="muted">Только чтение: права править задачи этого проекта у вас нет.</span></div>';
+      : '<div class="actions">' + chatBtn + '<button class="btn" type="button" data-copy>Ссылка</button><span class="muted">Только чтение: права править задачи этого проекта у вас нет.</span></div>';
     const ask = t.prompt ? '<section class="ask"><h3 class="subhead">' + MSG + 'Сообщение для ИИ' + (can ? '<button class="linkbtn" type="button" data-askclear>убрать</button>' : "") + '</h3><p class="notes">' + linkify(t.prompt) + '</p></section>' : "";
     const notes = t.notes ? '<section class="task-description"><h3 class="subhead">Описание</h3><p class="notes">' + linkify(t.notes) + '</p></section>' : "";
     const done = t.checklist.filter(c => c.on).length;
@@ -1485,15 +1495,21 @@
   function parseHash() {
     let raw = location.hash.replace(/^#/, "");
     try { raw = decodeURIComponent(raw); } catch (e) { /* оставим как есть */ }
-    let r = null, t = null, u = null;
+    let r = null, t = null, u = null, chatTask = "", chatSession = "";
     raw.split("&").forEach(part => {
       const i = part.indexOf("="), k = i < 0 ? part : part.slice(0, i), v = i < 0 ? "" : part.slice(i + 1);
       if (k === "t" && v) t = v;
       else if (k === "u" && v) u = v;
+      else if (k === "task" && v) chatTask = v;
+      else if (k === "session" && v) chatSession = v;
       else if ((k === "q" || k === "a" || k === "p") && v) r = {view: k, id: v};
       else if (k === "board") r = {view: k, id: v};
       else if (k === "overview" || k === "all" || k === "log" || k === "people" || k === "control" || k === "usage" || k === "chat") r = {view: k};
     });
+    if (r && r.view === "chat") {
+      if (chatTask) r.task = chatTask;
+      if (chatSession) r.session = chatSession;
+    }
     if (u && !r) r = {view: "people"};
     return {r, t, u};
   }
@@ -1501,6 +1517,10 @@
   function hashFor(r, t) {
     let s = (r.view === "q" || r.view === "a" || r.view === "p") ? r.view + "=" + encodeURIComponent(r.id)
       : r.view === "board" && r.id ? "board=" + encodeURIComponent(r.id).replace("%3A", ":") : r.view;
+    if (r.view === "chat") {
+      if (r.task) s += "&task=" + encodeURIComponent(r.task);
+      if (r.session) s += "&session=" + encodeURIComponent(r.session);
+    }
     if (t) s += "&t=" + encodeURIComponent(t);
     return "#" + s;
   }
@@ -1553,7 +1573,7 @@
 
   // ---------- события ----------
 
-  const CLICKS = "[data-nav],[data-task],[data-close],[data-reset],[data-more-closed],[data-status],[data-take],[data-pass],[data-holder],[data-edit],[data-cancel],[data-step],[data-copy],[data-del],[data-addrow],[data-rmrow],[data-aiedit],[data-aicancel],[data-run],[data-askonly],[data-askclear],[data-runstop],[data-tglink],[data-tgunlink],[data-logactor],[data-new],[data-me],[data-logout]," +
+  const CLICKS = "[data-nav],[data-task],[data-open-chat-task],[data-close],[data-reset],[data-more-closed],[data-status],[data-take],[data-pass],[data-holder],[data-edit],[data-cancel],[data-step],[data-copy],[data-del],[data-addrow],[data-rmrow],[data-aiedit],[data-aicancel],[data-run],[data-askonly],[data-askclear],[data-runstop],[data-tglink],[data-tgunlink],[data-logactor],[data-new],[data-me],[data-logout]," +
     "[data-person],[data-pnew],[data-ungrant],[data-role],[data-revoke-key],[data-revoke-invite],[data-copy-secret],[data-pedit],[data-active],[data-addgrant],[data-board],[data-attach],[data-fdel],[data-layout]";
 
   document.addEventListener("click", ev => {
@@ -1563,6 +1583,13 @@
     if (!el || !el.hasAttribute("data-me")) hideMenu();
     if (!el) return;
     const d = el.dataset;
+    if (d.openChatTask !== undefined) {
+      const next = {view: "chat"};
+      if (d.openChatTask) next.task = d.openChatTask;
+      if (d.openChatSession) next.session = d.openChatSession;
+      location.hash = hashFor(next, null);
+      return;
+    }
     if (d.board !== undefined) {
       location.hash = hashFor({view: "board", id: d.board}, null);
     } else if (d.attach !== undefined) {
