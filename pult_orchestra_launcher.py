@@ -21,7 +21,7 @@ def probe(quotas=False):
     result={'probe_only':True,'model_calls':0,'node':executable('node',dict(__import__('os').environ)), 'commands':commands}
     if quotas:
         result['quotas']={}
-        for name,fn in [('codex',pult_usage.read_codex),('kimi',pult_usage.read_kimi),('factory',pult_usage.read_factory),('zai',pult_usage.read_zai)]:
+        for name,fn in [('codex',pult_usage.read_codex),('kimi',pult_usage.read_kimi),('factory',pult_usage.read_factory),('zai',pult_usage.read_zai),('workmate',pult_usage.read_workmate)]:
             try:
                 result['quotas'][name]=fn()
             except Exception as exc:

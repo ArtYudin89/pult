@@ -231,8 +231,9 @@ class Scheduling(unittest.TestCase):
         self.assertEqual(snap["providers"][0]["fetched_at"], usage.stamp(NOW - 601))
         self.assertEqual(snap["providers"][0]["metadata_source"], "orchestra configuration")
         self.assertIn("50 с", obj.start(manual=True))
-        self.assertEqual(len(snap["providers"]), 7)
+        self.assertEqual(len(snap["providers"]), 8)
         self.assertEqual(snap["providers"][6]["provider"], "zai")
+        self.assertEqual(snap["providers"][7]["provider"], "workmate")
         self.assertIsNone(snap["providers"][2]["session_usage"])
         self.assertIsNone(snap["providers"][2]["fetched_at"])
         self.assertEqual(snap["providers"][4]["status"], "unavailable")
@@ -529,8 +530,73 @@ class ZaiQuota(unittest.TestCase):
         failed.set_exception(usage.SourceError("z.ai: quota/limit вернул HTTP 401."))
         collector.last_attempt, collector.pending = NOW, {"zai": failed}
         snap = collector.snapshot()
-        zai = snap["providers"][-1]
+        zai = next(p for p in snap["providers"] if p["provider"] == "zai")
         self.assertEqual((zai["provider"], zai["status"], zai["error"]), ("zai", "error", "z.ai: quota/limit вернул HTTP 401."))
+
+
+def workmate_response(five=12.5, five_reset="2026-12-11T16:23:17+00:00", week=3.0, week_reset="2026-12-12T05:39:03+00:00"):
+    return {
+        "limits": {
+            "sliding_5h": {"used_percent": five, "resets_at": five_reset},
+            "weekly": {"used_percent": week, "resets_at": week_reset},
+        }
+    }
+
+
+class WorkmateQuota(unittest.TestCase):
+    key = "wm-SECRET-fixture-key-0123456789abcdef"
+
+    def key_file(self, content):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "key.txt"
+        path.write_text(content, encoding="utf-8")
+        return path
+
+    def test_normalizes_sliding_5h_and_weekly(self):
+        item = usage.normalize_workmate(workmate_response(), usage.stamp(NOW))
+        self.assertEqual((item["provider"], item["status"], item["source_kind"]),
+                         ("workmate", "ok", "workmate_public_budget"))
+        five, week = item["windows"]
+        self.assertEqual((five["id"], five["window_minutes"], five["used"]["value"], five["remaining"]["value"]),
+                         ("five_hour", 300, 12.5, 87.5))
+        self.assertEqual((week["id"], week["window_minutes"], week["used"]["value"], week["remaining"]["value"]),
+                         ("weekly", 10080, 3.0, 97.0))
+        self.assertEqual(usage.normalize_workmate(workmate_response(five=100))["status"], "exhausted")
+        self.assertIsNone(usage.normalize_workmate(workmate_response(five=0, five_reset=None))["windows"][0]["reset_at"])
+
+    def test_rejects_malformed_payload(self):
+        for bad in (None, {}, {"limits": {}}, {"limits": {"sliding_5h": {"used_percent": 150}}}):
+            with self.assertRaises(usage.SourceError):
+                usage.normalize_workmate(bad)
+
+    def test_read_workmate_uses_file_and_hides_key(self):
+        path = self.key_file(self.key + "\n")
+        seen = {}
+        with mock.patch.object(usage, "build_opener") as build:
+            def open_req(request, timeout=0):
+                seen["req"], seen["timeout"] = request, timeout
+                return FakeResponse(workmate_response())
+            build.return_value.open.side_effect = open_req
+            item = usage.read_workmate(path)
+        self.assertEqual(item["status"], "ok")
+        self.assertEqual(seen["req"].get_header("Authorization"), "Bearer " + self.key)
+        self.assertNotIn(self.key, json.dumps(item))
+
+        with mock.patch.object(usage, "build_opener") as build:
+            build.return_value.open.side_effect = HTTPError(
+                usage.WORKMATE_BUDGET_URL, 401, "Bearer " + self.key, {}, None
+            )
+            with self.assertRaisesRegex(usage.SourceError, "HTTP 401") as raised:
+                usage.read_workmate(path)
+        self.assertNotIn(self.key, str(raised.exception))
+
+    def test_collector_includes_workmate_by_default(self):
+        collector = usage.UsageCollector()
+        self.addCleanup(collector.close)
+        self.assertIs(collector.adapters["workmate"], usage.read_workmate)
+        snap = collector.snapshot()
+        self.assertEqual(snap["providers"][-1]["provider"], "workmate")
 
 
 if __name__ == "__main__":

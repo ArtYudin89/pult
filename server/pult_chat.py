@@ -255,7 +255,7 @@ def configure_scope(host, path, ident, method, query, body):
 def native_key(row):
     provider = row.get("provider")
     native = row.get("native_session_id")
-    if provider in ("factory", "glm-zai"):
+    if provider in ("factory", "glm-zai", "workmate"):
         provider = "droid"
     return f"{provider}:{native}" if provider and native else ""
 

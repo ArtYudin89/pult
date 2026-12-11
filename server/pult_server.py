@@ -508,7 +508,7 @@ def v_usage(raw):
     timestamp(raw.get('attempted_at'))
     text(raw.get('task_usage_note'))
     providers = raw['providers']
-    if not isinstance(providers, list) or len(providers) > 7:
+    if not isinstance(providers, list) or len(providers) > 8:
         fail()
     seen = set()
     for item in providers:
@@ -517,7 +517,7 @@ def v_usage(raw):
                    'error', 'note', 'windows', 'credits', 'session_usage'),
             ('provider', 'status', 'windows'))
         provider = item['provider']
-        if not isinstance(provider, str) or provider not in ('codex', 'kimi', 'qwen', 'factory', 'claude', 'google', 'zai') or provider in seen:
+        if not isinstance(provider, str) or provider not in ('codex', 'kimi', 'qwen', 'factory', 'claude', 'google', 'zai', 'workmate') or provider in seen:
             fail()
         seen.add(provider)
         if item['status'] not in ('ok', 'stale', 'error', 'exhausted', 'unavailable', 'unsupported'):

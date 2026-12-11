@@ -31,7 +31,7 @@ AUTO_SECONDS = 300
 MANUAL_SECONDS = 60
 STALE_SECONDS = 600
 COLLECTION_TIMEOUT_SECONDS = 150
-PROVIDERS = ("codex", "kimi", "qwen", "factory", "claude", "google", "zai")
+PROVIDERS = ("codex", "kimi", "qwen", "factory", "claude", "google", "zai", "workmate")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 CLAUDE_RATE_LIMITS = Path(__file__).resolve().parent / ".local" / "claude-rate-limits.json"
 
@@ -106,6 +106,7 @@ def unknown(provider):
         "claude": ("unavailable", "Ожидается свежий замер Claude Code rate_limit_event из сессии по подписке."),
         "google": ("unavailable", "Ожидается чтение квоты официального клиента Antigravity (Language Server)."),
         "zai": ("unavailable", "Ожидается ключ GLM Coding Plan в ~/.cline/data/secrets.json для чтения квоты z.ai."),
+        "workmate": ("unavailable", "Ожидается API-ключ 1С:Напарника (WORKMATE_API_KEY, WORKMATE_API_KEY_FILE или ~/.workmate/api_key.txt) для чтения /public/v1/budget."),
     }
     status, reason = reasons[provider]
     return {"provider": provider, "account_label": None, "model": None, "effort": None,
@@ -692,6 +693,91 @@ def read_zai(secrets_path=None, timeout=15):
     return normalize_zai(payload)
 
 
+WORKMATE_BUDGET_URL = "https://code.1c.ai/public/v1/budget"
+WORKMATE_KEY_FILES = (
+    Path.home() / ".workmate" / "api_key.txt",
+    Path(__file__).resolve().parent.parent / "1с" / "workmate" / "key.txt",
+)
+WORKMATE_WINDOWS = (
+    ("sliding_5h", "five_hour", "5 часов", 300),
+    ("weekly", "weekly", "Неделя", 10080),
+)
+
+
+def normalize_workmate(payload, fetched_at=None):
+    limits = payload.get("limits") if isinstance(payload, dict) else None
+    if not isinstance(limits, dict):
+        raise SourceError("1С:Напарник: некорректный ответ /public/v1/budget.")
+    item = unknown("workmate")
+    item.update(status="ok", fetched_at=fetched_at or stamp(), source_kind="workmate_public_budget",
+                source_detail="code.1c.ai/public/v1/budget",
+                account_label="1С:Напарник · API",
+                note="Процент использования из /public/v1/budget; остаток вычислен. Сброс 5 ч равен null, пока окно не начато.")
+    for src_key, ident, label, minutes in WORKMATE_WINDOWS:
+        row = limits.get(src_key)
+        raw = row if isinstance(row, dict) else None
+        item["windows"].append(window(ident, label, raw, ("used_percent", "resets_at"), minutes=minutes))
+    known = [w["remaining"] for w in item["windows"] if w["remaining"] is not None]
+    if not known:
+        raise SourceError("1С:Напарник: в /public/v1/budget нет окон 5 часов и недели.")
+    if any(m["value"] == 0 for m in known):
+        item["status"] = "exhausted"
+    return item
+
+
+def workmate_key(path=None, environ=None):
+    env = os.environ if environ is None else environ
+    if path is None:
+        env_key = str(env.get("WORKMATE_API_KEY") or "").strip()
+        if env_key:
+            if len(env_key) > 4096 or not env_key.isprintable() or any(ch.isspace() for ch in env_key):
+                raise SourceError("1С:Напарник: ключ в WORKMATE_API_KEY имеет неверный формат.")
+            return env_key
+        configured = str(env.get("WORKMATE_API_KEY_FILE") or "").strip()
+        if configured:
+            path = Path(configured)
+        else:
+            path = next((p for p in WORKMATE_KEY_FILES if p.is_file()), WORKMATE_KEY_FILES[0])
+    try:
+        key = Path(path).read_text(encoding="utf-8-sig").strip()
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        raise SourceError("1С:Напарник: файл ключа не читается.") from None
+    if not key:
+        return None
+    if len(key) > 4096 or not key.isprintable() or any(ch.isspace() for ch in key):
+        raise SourceError("1С:Напарник: ключ в файле имеет неверный формат.")
+    return key
+
+
+def read_workmate(key_path=None, timeout=15):
+    """The key stays in memory: never in errors, records, logs or subprocess arguments."""
+    key = workmate_key(key_path)
+    if key is None:
+        return unknown("workmate")
+    base = str(os.environ.get("WORKMATE_API_BASE_URL") or "").strip().rstrip("/")
+    url = (base + "/budget") if base else WORKMATE_BUDGET_URL
+    request = Request(url, headers={"Authorization": "Bearer " + key, "Accept": "application/json"})
+    try:
+        with build_opener(_NoRedirect()).open(request, timeout=timeout) as response:
+            body = response.read(200_001)
+    except HTTPError as exc:
+        code = exc.code if type(exc.code) is int else 0
+        raise SourceError("1С:Напарник: /public/v1/budget вернул HTTP " + str(code) + ".") from None
+    except (URLError, OSError, ValueError):
+        raise SourceError("1С:Напарник: /public/v1/budget недоступен (сеть, TLS или таймаут).") from None
+    finally:
+        del key, request
+    if len(body) > 200_000:
+        raise SourceError("1С:Напарник: слишком большой ответ /public/v1/budget.")
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        raise SourceError("1С:Напарник: ответ /public/v1/budget не является JSON.") from None
+    return normalize_workmate(payload)
+
+
 GOOGLE_LS_PATH = "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
 GOOGLE_WINDOW_MINUTES = {"five_hour": 300, "daily": 1440, "weekly": 10080, "monthly": 43200}
 
@@ -780,7 +866,7 @@ class UsageCollector:
     def __init__(self, adapters=None, clock=time.time, auto_seconds=AUTO_SECONDS, stale_seconds=STALE_SECONDS):
         self.adapters = adapters if adapters is not None else {
             "codex": read_codex, "kimi": read_kimi, "qwen": read_qwen, "factory": read_factory,
-            "claude": read_claude_live, "google": read_google, "zai": read_zai,
+            "claude": read_claude_live, "google": read_google, "zai": read_zai, "workmate": read_workmate,
         }
         self.clock = clock
         self.auto_seconds = auto_seconds
@@ -846,7 +932,7 @@ class UsageCollector:
             if item["stale"] and item["status"] == "ok":
                 item["status"] = "stale"
             aliases = {"droid": "factory", "cc": "claude", "antigravity": "google", "gemini": "google",
-                       "glm": "zai", "glm-zai": "zai"}
+                       "glm": "zai", "glm-zai": "zai", "naparnik": "workmate", "1c-workmate": "workmate"}
             runtime = [a for a in agents if aliases.get(a.get("provider", "").lower(), a.get("provider", "").lower()) == provider]
             if runtime:
                 item.update(model=", ".join(dict.fromkeys(a.get("model") or "unknown" for a in runtime)),
