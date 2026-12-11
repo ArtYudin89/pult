@@ -6,8 +6,9 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
+import pult_runner
 from server import pult_chat, pult_server
 
 
@@ -193,7 +194,8 @@ class ChatC2(unittest.TestCase):
 
     def test_sse_delivers_a_frame_before_the_upstream_ends(self):
         try:
-            with self.open("GET", PREFIX + "/scoped/api/events", headers={"Last-Event-ID": "6"}) as response:
+            with self.open("GET", PREFIX + "/scoped/api/events",
+                           headers={"Last-Event-ID": "6", "X-Expected-Epoch": "g_old"}) as response:
                 self.assertEqual(response.status, 200)
                 self.assertEqual(response.getheader("X-Accel-Buffering"), "no")
                 self.assertEqual(response.readline(), b"id: 7\n")
@@ -206,6 +208,7 @@ class ChatC2(unittest.TestCase):
                 self.assertEqual(response.readline(), b"\n")
                 self.assertFalse(self.gateway.release.is_set())
                 self.assertEqual(self.gateway.requests[0][2]["Last-Event-ID"], "6")
+                self.assertEqual(self.gateway.requests[0][2]["X-Expected-Epoch"], "g_old")
                 self.gateway.release.set()
                 self.assertEqual(response.readline(), b": keepalive\n")
         finally:
@@ -255,7 +258,112 @@ class ChatC2(unittest.TestCase):
             method, params = delivery.args
             self.assertEqual(method, "sendMessage")
             self.assertEqual(params["chat_id"], "owner")
-            self.assertTrue(params["text"].endswith("#chat"))
+            url = json.loads(params["reply_markup"])["inline_keyboard"][0][0]["url"]
+            self.assertTrue(params["text"].endswith(url))
+            self.assertIn(url, {self.origin + "#chat?host=pc&session=" + sid for sid in (SID, OTHER, ERROR)})
+
+    def test_notice_retries_after_telegram_rejects_delivery(self):
+        snapshot = {"sessions": [{"id": SID, "status": "error", "last_event_id": 7}]}
+        bot = Mock(base_url=self.origin)
+        bot.call.side_effect = [RuntimeError("HTTP 429"), {"message_id": 13}]
+        host = self.chat.hosts["pc"]
+        pult_chat.send_attention(self.db, bot, host, snapshot, pult_server.now_iso)
+        self.assertEqual(self.db.q("SELECT * FROM chat_notice_sent"), [])
+        pult_chat.send_attention(self.db, bot, host, snapshot, pult_server.now_iso)
+        pult_chat.send_attention(self.db, bot, host, snapshot, pult_server.now_iso)
+        self.assertEqual(bot.call.call_count, 2)
+        self.assertEqual(len(self.db.q("SELECT * FROM chat_notice_sent")), 1)
+
+    def test_tunnel_uses_gateway_authority(self):
+        config = {"url": f"http://127.0.0.1:{self.gateway.server_port}", "token": TOKEN}
+        for extra, expected in (({"remote_port": 47452}, "127.0.0.1:47452"),
+                                ({"host_header": "localhost:47452"}, "localhost:47452")):
+            hosts = pult_chat.load_hosts({"PULT_CHAT_HOSTS": json.dumps({"pc": {**config, **extra}})})
+            with hosts["pc"].request("GET", "/api/health") as response:
+                self.assertEqual(response.status, 200)
+            self.assertEqual(self.gateway.requests[-1][2]["Host"], expected)
+        for bad in ({"host_header": "external.example:443"}, {"host_header": "localhost:2\r\nX: yes"},
+                    {"remote_port": True}, {"remote_port": 65536}):
+            with self.assertRaises(ValueError):
+                pult_chat.load_hosts({"PULT_CHAT_HOSTS": json.dumps({"pc": {**config, **bad}})})
+
+    def test_incremental_project_scope_hides_parent_and_layout(self):
+        host = self.chat.hosts["scoped"]
+        visible = {}
+        row = {"id": SID, "cwd": "C:/work/one", "parent_native_key": "codex:outside",
+               "parent_gateway_id": OTHER, "parent_session_id": OTHER, "parent_title": "outside"}
+        snapshot = {"type": "snapshot", "payload": {"sessions": [dict(row)], "chat_layout": {"private": OTHER}}}
+        update = {"type": "session_updated", "payload": {"session": dict(row)}}
+        for event in (snapshot, update):
+            self.assertTrue(pult_chat.scoped_event(host, event, visible))
+            self.assertNotIn("outside", json.dumps(event))
+            self.assertNotIn(OTHER, json.dumps(event))
+        self.assertEqual(set(visible), {SID})
+        parent = {"id": OTHER, "cwd": "C:/work/one", "provider": "factory", "native_session_id": "parent"}
+        child = {**row, "parent_native_key": "droid:parent", "parent_title": "Local parent"}
+        snapshot = {"type": "snapshot", "payload": {"sessions": [dict(child), parent]}}
+        self.assertTrue(pult_chat.scoped_event(host, snapshot, visible))
+        self.assertEqual(snapshot["payload"]["sessions"][0], child)
+        native_only = {key: value for key, value in child.items() if key not in ("parent_session_id", "parent_gateway_id")}
+        update = {"type": "session_updated", "payload": {"session": dict(native_only)}}
+        self.assertTrue(pult_chat.scoped_event(host, update, visible))
+        self.assertEqual(update["payload"]["session"], native_only)
+        pult_chat.scoped_event(host, {"type": "session_deleted", "payload": {"session_id": OTHER, "cwd": parent["cwd"]}}, visible)
+        self.assertTrue(pult_chat.scoped_event(host, update, visible))
+        self.assertNotIn("parent_native_key", update["payload"]["session"])
+
+    def test_control_link_and_dismiss_survive_poll_until_process_stops(self):
+        now = pult_server.now_iso()
+        owner = {"id": "owner", "kind": "person"}
+        executor = {"id": "runner", "kind": "model"}
+        with self.db.tx() as c:
+            c.execute("INSERT INTO actors(id,name,kind,owner_id) VALUES('runner','Runner','model','owner')")
+            c.execute("INSERT INTO areas(id,name,prefix) VALUES('area','Area','T')")
+            c.execute("INSERT INTO projects(id,area_id,name,path) VALUES('project','area','Project','C:/work')")
+            c.execute("INSERT INTO tasks(key,project_id,title,status,created_at,created_by,updated_at,updated_by) "
+                      "VALUES('T-1','project','Chat','doing',?,'owner',?,'owner')", (now, now))
+            rid = c.execute("INSERT INTO runs(task_id,task_key,executor,requested_by,created_at,updated_at,status,session,folder) "
+                            "VALUES(1,'T-1','runner','owner',?,?,'working',?,'C:/work/sub')", (now, now, SID)).lastrowid
+        row, = self.db.control_center(owner)["runs"]
+        self.assertEqual((row["session"], row["cwd"], row["project"]), (SID, "C:/work/sub", "project"))
+        with self.db.tx() as c:
+            c.execute("UPDATE runs SET session='../unsafe?token=value',folder='' WHERE id=?", (rid,))
+        row, = self.db.control_center(owner)["runs"]
+        self.assertEqual((row["session"], row["cwd"]), ("", "C:/work"))
+        self.db.stop_run(owner, rid)
+        self.db.dismiss_run(owner, rid)
+        for _ in range(2):
+            self.assertIn(rid, self.db.runner_poll(executor, {"busy": True})["stop"])
+        self.assertTrue(self.db.run_report(executor, rid, {"status": "working"})["stop"])
+        runner = pult_runner.Runner({"cli": Mock(), "poll": 1})
+        runner.active = {"run": {"id": rid}}
+        runner.api = lambda method, path, body, **kw: self.db.runner_poll(executor, body)
+        with patch.object(runner, "stop", side_effect=lambda reason: setattr(runner, "active", None)) as stop:
+            runner.tick()
+        stop.assert_called_once()
+        recovered = self.db.runner_poll(executor, {"hello": True})
+        self.assertEqual([item["id"] for item in recovered["mine"]], [rid])
+        self.assertEqual(self.db.run_report(executor, rid, {"status": "stopped"})["status"], "stopped")
+        self.assertNotIn(rid, self.db.runner_poll(executor, {"busy": True})["stop"])
+
+    def test_runner_retries_discovery_before_acknowledging_a_stop(self):
+        runner = pult_runner.Runner({"cli": Mock(), "poll": 1})
+        run = {"id": 23, "task": "T-1", "bg": "local-process", "started_at": pult_server.now_iso()}
+        runner.api = Mock(return_value={"mine": [run], "stop": [23]})
+        with patch.object(pult_runner, "agents", side_effect=[None, {"local-process": {}}]), \
+             patch.object(runner, "stop", side_effect=lambda reason: setattr(runner, "active", None)) as stop:
+            runner.tick(hello=True)
+            stop.assert_not_called()
+            runner.tick()
+            self.assertTrue(runner.api.call_args.args[2]["hello"])
+            stop.assert_called_once()
+
+    def test_deploy_installs_chat_module_next_to_server(self):
+        deploy = Path(__file__).resolve().parents[1] / "deploy"
+        self.assertRegex((deploy / "deploy.ps1").read_text(encoding="utf-8"),
+                         r'(?m)^scp .*"\$root\\server\\pult_chat\.py" "\$\{target\}:\$stage/server/"')
+        self.assertIn('install -m 0644 "$SRC/server/pult_chat.py" "$APP/pult_chat.py"',
+                      (deploy / "install.sh").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

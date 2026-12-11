@@ -1489,7 +1489,8 @@ class DB:
             except ApiError:
                 principal = None
             output, recent = [], 0
-            for r in c.execute("SELECT r.*, t.title, t.project_id FROM runs r JOIN tasks t ON t.id=r.task_id "
+            for r in c.execute("SELECT r.*, t.title, t.project_id, p.path AS project_path FROM runs r "
+                               "JOIN tasks t ON t.id=r.task_id JOIN projects p ON p.id=t.project_id "
                                "ORDER BY r.id DESC"):
                 if not access.get(r["project_id"]):
                     continue
@@ -1522,6 +1523,11 @@ class DB:
                         actions.append("continue")
                 d = {k: r[k] for k in ("id", "status", "created_at", "updated_at", "model", "effort",
                       "question", "reason", "stop_requested", "resume_of")}
+                session = r["session"] or ""
+                d["session"] = session if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", session) else ""
+                d["project"] = r["project_id"]
+                d["cwd"] = next((path for path in (r["folder"], r["project_path"])
+                                 if pult_chat.cwd_key(path) and all(ord(ch) >= 32 for ch in path)), "")
                 last_control = c.execute("SELECT id,kind,status,result,at FROM run_controls WHERE run_id=? "
                                          "ORDER BY id DESC LIMIT 1", (r["id"],)).fetchone()
                 d.update(task=r["task_key"], title=r["title"], executor=r["executor"],
@@ -1740,8 +1746,9 @@ class DB:
             if r["status"] not in (*RUN_ACTIVE, "asked"):
                 raise ApiError(409, f"сессия уже {RUN_RU[r['status']]}")
             stamp = now_iso()
-            c.execute("UPDATE runs SET status = 'stopped', finished_at = ?, updated_at = ?, reason = ? "
-                      "WHERE id = ?", (stamp, stamp, "снято владельцем", r["id"]))
+            pending_stop = r["status"] in ("started", "working", "blocked") or r["stop_requested"]
+            c.execute("UPDATE runs SET status = 'stopped', finished_at = ?, updated_at = ?, reason = ?, "
+                      "stop_requested = ? WHERE id = ?", (stamp, stamp, "снято владельцем", int(pending_stop), r["id"]))
             task = c.execute("SELECT * FROM tasks WHERE id = ?", (r["task_id"],)).fetchone()
             if task:
                 self._journal(c, actor, actor.get("via"), "run", task=task, changes=["Заявка ИИ снята принудительно"])
@@ -1803,8 +1810,13 @@ class DB:
             active = c.execute("SELECT * FROM runs WHERE executor = ? AND status IN ('started', 'working', 'blocked') "
                                "ORDER BY id", (actor["id"],)).fetchall()
             stop = [r["id"] for r in active if r["stop_requested"] or not transfers.runner_access(c, r)]
+            dismissed = c.execute("SELECT * FROM runs WHERE executor=? AND status='stopped' AND stop_requested=1 "
+                                  "ORDER BY id", (actor["id"],)).fetchall()
+            stop.extend(r["id"] for r in dismissed)
             # первый опрос после запуска исполнителя: его незавершённые сессии — подхватить или закрыть
             mine = [self._run_for_runner(c, r) for r in active] if body.get("hello") else []
+            if dismissed and not body.get("busy") and not mine:
+                mine = [self._run_for_runner(c, dismissed[0])]
             run = None
             if not body.get("busy") and not mine:
                 queued = c.execute("SELECT * FROM runs WHERE executor = ? AND status = 'queued' ORDER BY id",
@@ -1853,6 +1865,16 @@ class DB:
         r = self._run_row(c, run_id)
         if r["executor"] != actor["id"]:
             raise ApiError(404, f"нет сессии {run_id}")
+        if r["status"] == "stopped" and r["stop_requested"]:
+            if status in ("stopped", "failed", "done", "asked"):
+                c.execute("UPDATE runs SET stop_requested=0 WHERE id=?", (r["id"],))
+                self.bump(c)
+                return {"ok": True, "status": "stopped", "stop": False}, None
+            # Dismiss may have raced the first report containing the native handle.
+            for key in ("session", "bg", "folder"):
+                if body.get(key) and not r[key]:
+                    c.execute(f"UPDATE runs SET {key}=? WHERE id=?", (v_text(body[key], key, 300), r["id"]))
+            return {"ok": True, "status": "stopped", "stop": True}, None
         if r["status"] not in ("started", "working", "blocked"):
             return {"ok": False, "status": r["status"], "stop": False}, None
         sets = {}

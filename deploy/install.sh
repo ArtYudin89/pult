@@ -43,6 +43,7 @@ if [ -f "$DB" ]; then
     echo "копия базы до выкладки: $DATA/backup/before-deploy.db"
 fi
 install -m 0644 "$SRC/server/pult_server.py" "$APP/pult_server.py"
+install -m 0644 "$SRC/server/pult_chat.py" "$APP/pult_chat.py"
 for module in pult_participants.py pult_usage.py pult_global_usage.py pult_handoff.py pult_duty.py; do
     install -m 0644 "$SRC/$module" "$APP/$module"
 done

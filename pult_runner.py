@@ -380,6 +380,7 @@ class Runner:
     def __init__(self, cfg):
         self.cfg, self.cli = cfg, cfg["cli"]
         self.active = None   # сессия, которая идёт сейчас: по одной за раз
+        self.retry_recovery = False
         self.usage = {}      # последний известный расход: week, five, *_resets, at
         self.host = socket.gethostname()
 
@@ -399,6 +400,7 @@ class Runner:
 
     def tick(self, hello=False):
         busy = self.active is not None
+        hello = hello or self.retry_recovery
         body = {"host": self.host, "version": VERSION, "busy": busy, "hello": hello,
                 "wait": 0 if busy or hello else self.cfg["poll"]}
         body.update({k: self.usage[k] for k in ("week", "five", "week_resets", "five_resets")
@@ -406,10 +408,15 @@ class Runner:
         if self.usage.get("at"):
             body["usage_at"] = int(self.usage["at"])
         out = self.api("POST", "/api/runner/poll", body, timeout=self.cfg["poll"] + 30)
+        self.retry_recovery = False
         for run in out.get("mine") or []:
-            self.adopt(run)
+            if self.active is None:
+                self.adopt(run)
         if self.active and self.active["run"]["id"] in (out.get("stop") or []):
             self.stop("остановлена по просьбе человека")
+            if self.active:
+                time.sleep(WATCH_SEC)
+            return
         if out.get("run"):
             try:
                 self.start(out["run"])
@@ -423,7 +430,11 @@ class Runner:
     def adopt(self, run):
         """После перезапуска исполнителя: сессия, которую он вёл, ещё идёт — следим дальше, иначе — сбой."""
         bg = run.get("bg") or ""
-        alive = bg and not self.active and bg in (agents(self.cfg) or {})
+        listing = agents(self.cfg) if bg else {}
+        if listing is None:
+            self.retry_recovery = True
+            return  # Retry recovery when the CLI can confirm whether the process exists.
+        alive = bg and not self.active and bg in listing
         if not alive:
             return self.report(run["id"], status="failed", reason="исполнитель перезапускался, сессии уже нет")
         rid = run["id"]
@@ -545,7 +556,11 @@ class Runner:
         self.active = None
 
     def stop(self, reason, status="stopped"):
-        claude(self.cfg, "stop", self.active["bg"], timeout=60)
+        bg = self.active["bg"]
+        claude(self.cfg, "stop", bg, timeout=60)
+        listing = agents(self.cfg)
+        if listing is None or (bg in listing and listing[bg].get("state") not in ("stopped", "failed")):
+            return
         self.finish(status, reason=reason, result=self.text())
 
     def watch(self):
@@ -723,12 +738,15 @@ class CodexRunner(Runner):
 
     def stop(self, reason, status="stopped"):
         a = self.active
-        kill_tree(a["pid"])
+        if self.alive():
+            kill_tree(a["pid"])
         if a["proc"] is not None:
             try:
                 a["proc"].wait(10)
             except subprocess.TimeoutExpired:
-                pass
+                return
+        if self.alive():
+            return
         self.finish(status, reason=reason, result=self.text())
 
     def watch(self):

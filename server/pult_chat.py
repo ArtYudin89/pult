@@ -3,7 +3,9 @@
 PULT_CHAT_UI_DIR points to the separately installed orchestra-chat/vscode-ext/ui.
 PULT_CHAT_HOSTS_FILE (or PULT_CHAT_HOSTS) maps IDs to loopback tunnel URLs, a
 token_file (relative to the JSON file) or token, a label and optional absolute
-allowed_cwds on the gateway host. Telegram links use the Pult serve --url value.
+allowed_cwds on the gateway host. For a forwarded port, set remote_port to the
+gateway's listening port (e.g. 47452 for a local tunnel on 47453), or set
+host_header to its loopback HTTP authority. Telegram links use Pult serve --url.
 """
 
 import contextlib
@@ -75,6 +77,8 @@ class Host:
     tls: bool
     token: str = field(repr=False)
     allowed_cwds: tuple = None
+    host_header: str = ""
+    notice_lock: threading.Lock = field(default_factory=threading.Lock, compare=False, repr=False)
 
     def allows(self, cwd):
         return self.allowed_cwds is None or cwd_key(cwd) in map(cwd_key, self.allowed_cwds)
@@ -83,14 +87,16 @@ class Host:
         return self.allows(item.get("project_cwd") or item.get("worktree_repo_root") or item.get("cwd"))
 
     @contextlib.contextmanager
-    def request(self, method, path, body=None, cursor=None):
+    def request(self, method, path, body=None, cursor=None, epoch=None):
         connect = http.client.HTTPSConnection if self.tls else http.client.HTTPConnection
         connection = connect(self.hostname, self.port, timeout=5)
-        headers = {"Authorization": "Bearer " + self.token}
+        headers = {"Authorization": "Bearer " + self.token, "Host": self.host_header or f"127.0.0.1:{self.port}"}
         if body is not None:
             headers["Content-Type"] = "application/json"
         if cursor:
             headers["Last-Event-ID"] = cursor
+        if epoch:
+            headers["X-Expected-Epoch"] = epoch
         try:
             connection.connect()
             connection.sock.settimeout(25)
@@ -135,8 +141,15 @@ def load_hosts(environ):
         port = endpoint.port if endpoint.port is not None else (443 if endpoint.scheme == "https" else 80)
         if port == 0 or token in ident:
             raise ValueError
+        target = row.get("remote_port", port)
+        if type(target) is not int or not 1 <= target <= 65535:
+            raise ValueError
+        authority = row.get("host_header", f"127.0.0.1:{target}")
+        match = isinstance(authority, str) and re.fullmatch(r"(?:127\.0\.0\.1|localhost|\[::1\]):([0-9]{1,5})", authority)
+        if not match or not 1 <= int(match[1]) <= 65535 or ("remote_port" in row and int(match[1]) != target):
+            raise ValueError
         hosts[ident] = Host(ident, label, endpoint.hostname, port, endpoint.scheme == "https", token,
-                            None if folders is None else tuple(folders))
+                            None if folders is None else tuple(folders), authority)
     return hosts
 
 
@@ -146,6 +159,10 @@ def lookup_route(method, path):
     match = SESSION.fullmatch(path)
     if method == "GET" and path in GET_PATHS or method == "POST" and path in POST_PATHS:
         return None, path == "/api/events"
+    if ((method in {"GET", "PATCH"} and path in {"/api/settings", "/api/chat-layout"})
+            or (method == "POST" and path == "/api/chat-groups")
+            or (method in {"PATCH", "DELETE"} and re.fullmatch(r"/api/chat-groups/g_[a-f0-9]{32}", path))):
+        return None, False
     if HISTORY.fullmatch(path) and method == ("POST" if path.endswith("/open") else "GET"):
         return None, False
     if match:
@@ -198,6 +215,8 @@ def require_scope(allowed):
 def configure_scope(host, path, ident, method, query, body):
     if host.allowed_cwds is None:
         return
+    if path in {"/api/settings", "/api/chat-layout", "/api/chat-groups"} or path.startswith("/api/chat-groups/"):
+        require_scope(False)  # These resources apply to the entire host.
     if ident:
         detail = get_gateway(host, "/api/sessions/" + ident)
         require_scope(host.allows_session(detail.get("session", {})))
@@ -233,13 +252,35 @@ def configure_scope(host, path, ident, method, query, body):
         require_scope(False)
 
 
+def native_key(row):
+    provider = row.get("provider")
+    native = row.get("native_session_id")
+    if provider in ("factory", "glm-zai"):
+        provider = "droid"
+    return f"{provider}:{native}" if provider and native else ""
+
+
+def hide_external_parent(row, visible, native_keys):
+    parents = [row[key] for key in ("parent_gateway_id", "parent_session_id") if row.get(key)]
+    native = row.get("parent_native_key")
+    if parents and all(parent in visible for parent in parents):
+        if native and not any(visible[parent] == native for parent in parents):
+            row.pop("parent_native_key", None)
+        return
+    if not parents and native and native in native_keys:
+        return
+    for key in ("parent_title", "parent_gateway_id", "parent_native_key", "parent_session_id"):
+        row.pop(key, None)
+
+
 def scoped_sessions(host, payload):
     sessions = [row for row in payload.get("sessions", []) if host.allows_session(row)]
+    visible = {row["id"]: native_key(row) for row in sessions}
+    native_keys = set(visible.values())
     for row in sessions:
-        for key in ("parent_title", "parent_gateway_id", "parent_native_key"):
-            row.pop(key, None)
+        hide_external_parent(row, visible, native_keys)
     payload["sessions"] = sessions
-    return {row["id"] for row in sessions}
+    return visible
 
 
 def filter_reply(host, path, method, result):
@@ -262,8 +303,7 @@ def filter_reply(host, path, method, result):
         result.pop("active_peer_runs", None)
     if "session" in result and isinstance(result["session"], dict):
         require_scope(host.allows_session(result["session"]))
-        for key in ("parent_title", "parent_gateway_id", "parent_native_key"):
-            result["session"].pop(key, None)
+        hide_external_parent(result["session"], {}, ())
 
 
 def read_frames(response):
@@ -293,6 +333,8 @@ def scoped_event(host, event, visible):
     payload = event["payload"]
     kind = event["type"]
     if kind == "snapshot":
+        payload.pop("chat_layout", None)
+        payload.pop("settings", None)
         visible.clear()
         visible.update(scoped_sessions(host, payload))
         for prefix in ("archived", "deleted"):
@@ -305,21 +347,22 @@ def scoped_event(host, event, visible):
     if kind == "session_updated":
         item = payload["session"]
         if not host.allows_session(item):
-            visible.discard(item["id"])
+            visible.pop(item["id"], None)
             return False
+        hide_external_parent(item, visible, visible.values())
         if item.get("archived") or item.get("deleted_at"):
-            visible.discard(item["id"])
+            visible.pop(item["id"], None)
         else:
-            visible.add(item["id"])
+            visible[item["id"]] = native_key(item)
         return True
     if kind == "session_deleted":
-        visible.discard(payload["session_id"])
+        visible.pop(payload["session_id"], None)
         return host.allows(payload.get("cwd"))
     return payload.get("session_id") in visible
 
 
 def stream_frames(host, response, scoped=False):
-    visible = set()
+    visible = {}
     for lines in read_frames(response):
         event = decoded_event(lines)
         if event is None:
@@ -395,12 +438,15 @@ class Chat:
         last_id = handler.headers.get_all("Last-Event-ID", []) if stream else []
         if last_id and (len(last_id) > 1 or not re.fullmatch(r"[0-9]{1,19}", last_id[0])):
             raise ChatError(400, "Неверный Last-Event-ID.")
+        epoch = handler.headers.get_all("X-Expected-Epoch", []) if stream else []
+        if epoch and (len(epoch) != 1 or not HOST_ID.fullmatch(epoch[0])):
+            raise ChatError(400, "Неверный X-Expected-Epoch.")
         started = False
         try:
             configure_scope(host, path, ident, method, query, body)
             target = path + ("?" + urlencode(query, doseq=True) if query else "")
             data = json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8") if body is not None else None
-            with host.request(method, target, data, last_id[0] if last_id else None) as response:
+            with host.request(method, target, data, last_id[0] if last_id else None, epoch[0] if epoch else None) as response:
                 if stream and response.status == 200 and response.headers.get_content_type() == "text/event-stream":
                     handler.send_response(200)
                     handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -467,20 +513,25 @@ def send_attention(db, bot, host, snapshot, now):
     for ident, event_id, reason in attention_items(host, snapshot):
         for row in recipients:
             recipient = row["id"]
-            with db.tx() as connection:
-                tg = db.tg_of(recipient) if db.is_owner(connection, recipient) else None
-                if not tg:
-                    continue
-                # Claim before contacting Telegram. A timeout can mean Telegram already accepted it.
-                claimed = connection.execute("INSERT OR IGNORE INTO chat_notice_sent VALUES (?,?,?,?,?)",
-                                             (recipient, host.host_id, ident, event_id, now())).rowcount
-            if claimed:
+            key = (recipient, host.host_id, ident, event_id)
+            with host.notice_lock:
+                with db.tx() as connection:
+                    tg = db.tg_of(recipient) if db.is_owner(connection, recipient) else None
+                    if not tg or connection.execute("SELECT 1 FROM chat_notice_sent WHERE recipient=? AND host_id=? "
+                                                    "AND session_id=? AND event_id=?", key).fetchone():
+                        continue
                 label = " ".join(host.label.replace(host.token, "[redacted]").split())
+                url = bot.base_url.split("#", 1)[0] + "#chat?" + urlencode({"host": host.host_id, "session": ident})
                 try:
                     bot.call("sendMessage", {"chat_id": tg["chat"], "disable_web_page_preview": "true",
-                                             "text": f"{reason} · {label}\n{bot.base_url.split('#', 1)[0]}#chat"})
+                                             "text": f"{reason} · {label}\n{url}",
+                                             "reply_markup": json.dumps({"inline_keyboard": [
+                                                 [{"text": "Открыть в чате", "url": url}]]}, ensure_ascii=False)})
                 except RuntimeError:
                     print("chat notices: Telegram delivery unconfirmed", file=sys.stderr)
+                    continue
+                with db.tx() as connection:
+                    connection.execute("INSERT OR IGNORE INTO chat_notice_sent VALUES (?,?,?,?,?)", (*key, now()))
 
 
 def notice_loop(db, bot, host, now):

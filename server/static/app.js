@@ -578,6 +578,8 @@
         const qs = new URLSearchParams();
         if (route.task) qs.set("task", route.task);
         if (route.session) qs.set("session", route.session);
+        if (route.host) qs.set("host", route.host);
+        if (route.cwd) qs.set("cwd", route.cwd);
         const src = "/chat-ui/" + (qs.toString() ? "?" + qs.toString() : "");
         const existing = main.querySelector(".chat-frame");
         if (!existing) {
@@ -709,7 +711,7 @@
         const actions = r.actions || [], runner = r.runner || {};
         const ordered = actions.slice().sort((a,b) => ["message","continue","checkpoint","pause","resume","stop","dismiss"].indexOf(a) - ["message","continue","checkpoint","pause","resume","stop","dismiss"].indexOf(b));
         const options = ordered.map(a => '<option value="' + a + '">' + labels[a] + '</option>').join("");
-        const chatBtn = OWNER && S.chat_enabled ? '<button class="btn small" type="button" data-open-chat-task="' + esc(r.task) + '" data-open-chat-session="' + esc(r.session || "") + '">Открыть в чате</button>' : "";
+        const chatBtn = OWNER && S.chat_enabled ? '<button class="btn small" type="button" data-open-chat-task="' + esc(r.task) + '" data-open-chat-session="' + esc(r.session || "") + '" data-open-chat-cwd="' + esc(r.cwd || "") + '" data-open-chat-host="' + esc(r.host || runner.host || "") + '">Открыть в чате</button>' : "";
         return '<article class="control-card" data-run-state="' + esc(r.status) + '"><div class="control-top"><button class="linkbtn" data-task="' + esc(r.task) + '">' + esc(r.task) + '</button><span class="pill run-' + esc(r.status) + '">' + esc(RUN_RU[r.status] || r.status) + '</span><span class="hint">#' + r.id + '</span>' + chatBtn + '</div><h2>' + esc(r.title) + '</h2><p class="control-profile">' + esc(r.executor_name) + ' · ' + esc(r.model || "модель не указана") + ' · ' + esc(r.effort || "усилие не указано") + '</p><p class="control-health ' + (runner.online ? "online" : "offline") + '">' + (runner.online ? "Исполнитель на связи" : "Нет свежей связи с исполнителем") + (runner.seen ? ' · ' + esc(stamp(runner.seen)) : " · ещё не подключался") + '</p>' +
           '<details class="control-details" data-control-details="run-'+r.id+'"><summary>Участники, параметры и связь</summary><p class="hint">Источник модели: '+esc(origins[sources.model] || "не сохранён")+' · усилия: '+esc(origins[sources.effort] || "не сохранён")+'</p>' +
           (runner.host ? '<p class="hint">Хост · '+esc(runner.host)+'</p>' : "") + controlGroupDetails(r) +
@@ -1466,7 +1468,8 @@
     const nextExecutor = myModels().find(m => m.id === t.holder);
     const runBtn = S.me.kind === "person" && myModels().length && !live ? '<button class="btn primary" type="button" data-run>Выполнить' + (nextExecutor ? ': ' + esc(nextExecutor.name) : '') + '</button>' : "";
     const freeHint = runBtn ? freeModelHint() : "";
-    const chatBtn = OWNER && S.chat_enabled ? '<button class="btn" type="button" data-open-chat-task="' + esc(t.key) + '" data-open-chat-session="' + esc((card.runs && card.runs[0] && card.runs[0].session) || "") + '">Открыть в чате</button>' : "";
+    const latestRun = card.runs && card.runs[0];
+    const chatBtn = OWNER && S.chat_enabled ? '<button class="btn" type="button" data-open-chat-task="' + esc(t.key) + '" data-open-chat-session="' + esc((latestRun && latestRun.session) || "") + '" data-open-chat-cwd="' + esc((latestRun && latestRun.cwd) || (PROJ[t.project] && (PROJ[t.project].cwd || PROJ[t.project].path)) || "") + '" data-open-chat-host="' + esc((latestRun && (latestRun.host || (latestRun.runner && latestRun.runner.host))) || "") + '">Открыть в чате</button>' : "";
     const acts = can
       ? '<div class="actions">' + runBtn + chatBtn + (t.holder !== S.me.id ? '<button class="btn' + (runBtn ? "" : " primary") + '" type="button" data-take>Взять себе</button>' : "") +
         '<button class="btn" type="button" data-pass aria-expanded="' + passOpen + '">Передать</button><button class="btn" type="button" data-edit>Изменить</button><button class="btn" type="button" data-copy>Ссылка</button>' + freeHint + '</div>' + pass
@@ -1634,13 +1637,16 @@
   function parseHash() {
     let raw = location.hash.replace(/^#/, "");
     try { raw = decodeURIComponent(raw); } catch (e) { /* оставим как есть */ }
-    let r = null, t = null, u = null, chatTask = "", chatSession = "";
+    raw = raw.replace(/^chat\?/, "chat&");
+    let r = null, t = null, u = null, chatTask = "", chatSession = "", chatHost = "", chatCwd = "";
     raw.split("&").forEach(part => {
       const i = part.indexOf("="), k = i < 0 ? part : part.slice(0, i), v = i < 0 ? "" : part.slice(i + 1);
       if (k === "t" && v) t = v;
       else if (k === "u" && v) u = v;
       else if (k === "task" && v) chatTask = v;
       else if (k === "session" && v) chatSession = v;
+      else if (k === "host" && v) chatHost = v;
+      else if (k === "cwd" && v) chatCwd = v;
       else if ((k === "q" || k === "a" || k === "p") && v) r = {view: k, id: v};
       else if (k === "board") r = {view: k, id: v};
       else if (k === "today" || k === "overview" || k === "all" || k === "log" || k === "people" || k === "control" || k === "usage" || k === "chat") r = {view: k};
@@ -1648,6 +1654,8 @@
     if (r && r.view === "chat") {
       if (chatTask) r.task = chatTask;
       if (chatSession) r.session = chatSession;
+      if (chatHost) r.host = chatHost;
+      if (chatCwd) r.cwd = chatCwd;
     }
     if (u && !r) r = {view: "people"};
     return {r, t, u};
@@ -1659,6 +1667,8 @@
     if (r.view === "chat") {
       if (r.task) s += "&task=" + encodeURIComponent(r.task);
       if (r.session) s += "&session=" + encodeURIComponent(r.session);
+      if (r.host) s += "&host=" + encodeURIComponent(r.host);
+      if (r.cwd) s += "&cwd=" + encodeURIComponent(r.cwd);
     }
     if (t) s += "&t=" + encodeURIComponent(t);
     return "#" + s;
@@ -1734,6 +1744,8 @@
       const next = {view: "chat"};
       if (d.openChatTask) next.task = d.openChatTask;
       if (d.openChatSession) next.session = d.openChatSession;
+      if (d.openChatHost) next.host = d.openChatHost;
+      if (d.openChatCwd) next.cwd = d.openChatCwd;
       location.hash = hashFor(next, null);
       return;
     }

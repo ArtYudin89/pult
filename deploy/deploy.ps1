@@ -14,7 +14,8 @@ $stage = "/tmp/pult_deploy"
 
 ssh @sshArgs $target "rm -rf $stage; mkdir -p $stage/server/static/fonts $stage/deploy"
 if (-not $?) { exit 1 }
-scp -q @sshArgs "$root\server\pult_server.py" "${target}:$stage/server/"
+scp -q @sshArgs "$root\server\pult_server.py" "$root\server\pult_chat.py" "${target}:$stage/server/"
+if (-not $?) { exit 1 }
 $modules = @("pult_participants.py", "pult_usage.py", "pult_global_usage.py", "pult_handoff.py", "pult_duty.py") | ForEach-Object { Join-Path $root $_ }
 scp -q @sshArgs $modules "${target}:$stage/"
 $static = Get-ChildItem "$root\server\static" -File | ForEach-Object { $_.FullName }
