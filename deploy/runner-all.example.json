@@ -1,0 +1,58 @@
+{
+  "base": "C:\\claude_sandbox",
+  "poll": 25,
+  "gateway_url": "http://127.0.0.1:47452",
+  "gateway_autostart": {
+    "cwd": "C:\\claude_sandbox\\orchestra-chat",
+    "port": 47452,
+    "data_dir": "C:\\claude_sandbox\\orchestra-chat\\.local\\orch-gateway",
+    "pult_dir": "C:\\claude_sandbox\\pult"
+  },
+  "lock_port": 47451,
+  "extra_lock_ports": [47447, 47448],
+  "log_name": "runner-all.log",
+  "executors": [
+    {
+      "name": "antigravity",
+      "engine": "gateway",
+      "provider": "antigravity",
+      "token_file": "antigravity-pc.token",
+      "mode": "default"
+    },
+    {
+      "name": "codex",
+      "engine": "gateway",
+      "provider": "codex",
+      "token_file": "codex-runner.token",
+      "mode": "default",
+      "legacy_resume": true
+    },
+    {
+      "name": "kimi",
+      "engine": "gateway",
+      "provider": "kimi",
+      "token_file": "kimi-pc.token",
+      "mode": "auto"
+    },
+    {
+      "name": "droid",
+      "engine": "gateway",
+      "provider": "droid",
+      "token_file": "droid-pc.token",
+      "mode": "default"
+    },
+    {
+      "name": "qwen",
+      "engine": "gateway",
+      "provider": "qwen",
+      "token_file": "qwen-pc.token",
+      "mode": "auto"
+    },
+    {
+      "name": "claude",
+      "engine": "claude",
+      "token_file": "claude-runner.token",
+      "permission_mode": "auto"
+    }
+  ]
+}

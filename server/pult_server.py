@@ -99,7 +99,38 @@ RUN_RU = {"queued": "в очереди", "started": "запускается", "w
 RUN_LIMITS = {"budget": ("Бюджет запуска", 3.0, 0.1, 100.0), "minutes": ("Время запуска", 60, 1, 1440),
               "ceiling": ("Потолок недели", 80.0, 1.0, 100.0)}
 RUNNER_ONLINE_SEC = 90       # исполнитель спрашивает Пульт раз в полминуты; дольше молчит — «не в сети»
+NON_EXECUTOR_ACTORS = frozenset({"telegram-control"})
 DELIVERY_STATES = {"waiting", "confirmed", "blocked"}
+
+
+def v_runner_models(raw):
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or len(raw) > 64:
+        raise ApiError(400, "models: список до 64 моделей")
+    out = []
+    seen = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ApiError(400, "models: элемент должен быть объектом")
+        ident = v_ai(item.get("id"), "models[].id")
+        if not ident or ident in seen:
+            continue
+        seen.add(ident)
+        efforts_raw = item.get("efforts") or []
+        if not isinstance(efforts_raw, list) or len(efforts_raw) > 10:
+            raise ApiError(400, "models[].efforts: список до 10 уровней")
+        efforts = []
+        for ef in efforts_raw:
+            e = v_ai(ef, "models[].efforts[]")
+            if e and e not in efforts:
+                efforts.append(e)
+        entry = {"id": ident, "efforts": efforts}
+        label = v_text(item.get("label"), "models[].label", 80) if item.get("label") else ""
+        if label:
+            entry["label"] = label
+        out.append(entry)
+    return out
 
 
 def fresh_orchestra_snapshot(updated_at, now):
@@ -1618,6 +1649,8 @@ class DB:
                        (str(ident or ""),)).fetchone()
         if not ex:
             raise ApiError(400, "кто выполнит: нужна модель из участников")
+        if ex["id"] in NON_EXECUTOR_ACTORS:
+            raise ApiError(400, f"«{ex['name']}» — служебная учётная запись, она не выполняет задачи")
         if ex["owner_id"] != actor["id"]:
             raise ApiError(403, f"запускать «{ex['name']}» может только её хозяин — "
                                 f"{self._actor_name(c, ex['owner_id'])}")
@@ -1653,23 +1686,61 @@ class DB:
                 raise ApiError(409, f"у {row['key']} уже есть сессия ИИ: {RUN_RU[busy['status']]}")
             limits, ceiling = self._limits(c, body)
             duty_host = self.duty().assignment(c, actor, ex, row, limits, body)
-            orchestral = (self.runner_info(c, ex["id"]) or {}).get("engine") == "orchestra"
+            runner = self.runner_info(c, ex["id"]) or {}
+            orchestral = runner.get("engine") == "orchestra"
             card = {"project_id": row["project_id"],
                     "ai_model": v_ai(body["model"], "Модель ИИ") if "model" in body else row["ai_model"],
                     "ai_effort": v_ai(body["effort"], "Усилие ИИ") if "effort" in body else row["ai_effort"]}
             ai = self.ai_for(c, card)
+            explicit_model = bool(body.get("model"))
+            explicit_effort = bool(body.get("effort"))
+            chosen_model = ai["model"]
+            chosen_effort = ai["effort"]
+            model_source = "request" if explicit_model else ai.get("model_from") or "registry"
+            effort_source = "request" if explicit_effort else ai.get("effort_from") or "registry"
+            runner_models = runner.get("models") or []
+            if runner_models:
+                allowed = {m["id"]: list(m.get("efforts") or ()) for m in runner_models if m.get("id")}
+                r_def_model = runner.get("default_model") or ""
+                r_def_effort = runner.get("default_effort") or ""
+                if not chosen_model:
+                    if r_def_model:
+                        chosen_model = r_def_model
+                        model_source = "runner_default"
+                elif allowed and chosen_model not in allowed:
+                    if explicit_model:
+                        sample = ", ".join(list(allowed)[:6])
+                        raise ApiError(400, f"исполнитель «{ex['name']}» не поддерживает модель {chosen_model}. Доступны: {sample}")
+                    chosen_model = r_def_model if r_def_model in allowed else next(iter(allowed))
+                    model_source = "runner_default"
+                if chosen_model in allowed:
+                    efforts = allowed[chosen_model]
+                    if efforts:
+                        if chosen_effort and chosen_effort not in efforts:
+                            if explicit_effort:
+                                raise ApiError(400, f"для модели {chosen_model} усилие {chosen_effort} недоступно. Доступны: {', '.join(efforts)}")
+                            chosen_effort = r_def_effort if r_def_effort in efforts else ""
+                            effort_source = "runner_default"
+                        elif not chosen_effort and r_def_effort in efforts:
+                            chosen_effort = r_def_effort
+                            effort_source = "runner_default"
+                    else:
+                        if explicit_effort and chosen_effort:
+                            raise ApiError(400, f"для модели {chosen_model} усилие не настраивается")
+                        chosen_effort = ""
+                        effort_source = "runner_default"
             patch = {k: body[k] for k in ("notes", "model", "effort", "version") if k in body}
             patch.update(holder=ex["id"], status="doing", comment=message)
             if row["prompt"]:
                 patch["prompt"] = ""  # поручение уходит в заявку: ручная сессия не возьмёт его второй раз
-            line = (f"Передано в работу: {ex['name']} · {ai['model'] or 'модель по умолчанию'} · "
-                    f"усилие {ai['effort'] or 'по умолчанию'} · "
+            line = (f"Передано в работу: {ex['name']} · {chosen_model or 'модель по умолчанию'} · "
+                    f"усилие {chosen_effort or 'по умолчанию'} · "
                     + ("заданный бюджет " if orchestral else "бюджет ") + f"{pct(limits['budget'])} недели · " +
                     f"{limits['minutes']} мин")
             self._update_in_tx(c, actor, row, patch, extra=[line])
             row = self.task_row(c, row["key"])
-            profile_sources = {k: 'request' if body.get(k) else ai.get(k + '_from') or 'registry' for k in ('model', 'effort')}
-            run = self._insert_run(c, row, ex, actor, ai["model"], ai["effort"], message, limits, ceiling, profile_sources=profile_sources)
+            profile_sources = {"model": model_source, "effort": effort_source}
+            run = self._insert_run(c, row, ex, actor, chosen_model, chosen_effort, message, limits, ceiling, profile_sources=profile_sources)
             self.duty().bind(c, run, row, duty_host)
             self.bump(c)
             return {"task": self.task_out(c, row), "run": self.run_dict(run)}
@@ -1785,11 +1856,17 @@ class DB:
         with self.tx() as c:
             usage_reply = global_usage.UsageStore(self, v_usage, ApiError).poll(c, actor, body) if beat else {}
             if beat:
+                ready = bool(body.get("ready", True))
                 info = {"ts": time.time(), "seen": now_iso(), "host": v_text(body.get("host"), "host", 80),
-                        "version": v_text(body.get("version"), "version", 40), "busy": bool(body.get("busy"))}
+                        "version": v_text(body.get("version"), "version", 40),
+                        "busy": bool(body.get("busy")) or not ready, "ready": ready}
+                if body.get("unready_reason"):
+                    info["unready_reason"] = v_text(body.get("unready_reason"), "unready_reason", 200)
                 for k in ("engine", "default_model", "default_effort"):
                     if k in body:
                         info[k] = v_text(body[k], k, 80)
+                if "models" in body:
+                    info["models"] = v_runner_models(body["models"])
                 if type(body.get('handoff_protocol')) is int and body['handoff_protocol'] == handoff.PROTOCOL:
                     info['handoff_protocol'] = handoff.PROTOCOL
                 if type(body.get("leader_owner_protocol")) is int and body["leader_owner_protocol"] == 1:
@@ -1818,7 +1895,7 @@ class DB:
             if dismissed and not body.get("busy") and not mine:
                 mine = [self._run_for_runner(c, dismissed[0])]
             run = None
-            if not body.get("busy") and not mine:
+            if not body.get("busy") and body.get("ready", True) is not False and not mine:
                 queued = c.execute("SELECT * FROM runs WHERE executor = ? AND status = 'queued' ORDER BY id",
                                    (actor["id"],)).fetchall()
                 r = next((r for r in queued if self.transfers().claimable(c, r, body)), None)
@@ -3698,7 +3775,10 @@ class TelegramBot:
         if run['status'] == 'asked' and run['result'] and run['result'] != body:
             lines += ['', short(run['result'], 1000)]
         if run["status"] == "blocked" and run["bg"]:
-            lines += ["", f"На том компьютере: claude attach {run['bg']}"]
+            if run["bg"].startswith("gateway:"):
+                lines += ["", "Откройте чат в Пульте, чтобы подтвердить разрешение."]
+            else:
+                lines += ["", f"На том компьютере: claude attach {run['bg']}"]
         if self.base_url:
             lines += ["", f"{self.base_url}/#t={urllib.parse.quote(run['task'])}"]
         if event.get('kind') == 'question':

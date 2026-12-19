@@ -21,7 +21,7 @@
   let query = "", showAllClosed = false, logActor = "", passOpen = false, lastFocus = null;
   let cardSeq = 0, logSeq = 0, peopleSeq = 0, toastTimer = 0;
   let P = null, pcard = null, pmode = "view", pid = null, secret = null;
-  let boardWho = "", drag = null, suppressClick = 0, waitEdit = null, aiEdit = null;
+  let boardWho = "", drag = null, suppressClick = 0, waitEdit = null, runOpen = null, aiEdit = null;
   let controlSeq = 0, controlData = null;
   let listStatus = "", listHolder = "", todaySeq = 0, todayUsage = null;
   let uploads = [], upSeq = 0, pumping = false, dropDepth = 0;
@@ -260,7 +260,50 @@
   const short = (text, n) => { text = String(text || "").replace(/\s+/g, " ").trim(); return text.length > n ? text.slice(0, n - 1) + "…" : text; };
   const fmtPct = x => x == null ? "?" : String(Math.round(x * 10) / 10).replace(".", ",") + "%";
   const tsStamp = sec => { const d = new Date(sec * 1000); return String(d.getDate()).padStart(2, "0") + "." + String(d.getMonth() + 1).padStart(2, "0") + " " + String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0"); };
-  const myModels = () => S.actors.filter(a => a.kind === "model" && a.active && a.owner === S.me.id);
+  const NON_EXECUTORS = new Set(["telegram-control"]);
+  const myModels = () => S.actors.filter(a => a.kind === "model" && a.active && a.owner === S.me.id && !NON_EXECUTORS.has(a.id));
+  const runnerModelsFor = exId => (((S.runners || {})[exId] || {}).models || []);
+  const isTimeOnlyRunner = exId => {
+    const eng = String((((S.runners || {})[exId] || {}).engine) || "");
+    return eng.startsWith("gateway:") || eng === "codex";
+  };
+  const isRunnerReady = id => {
+    const r = (S.runners || {})[id];
+    return !!(r && r.online && r.ready !== false);
+  };
+  function runnerDefaults(exId, t) {
+    const r = (S.runners || {})[exId] || {}, ai = aiPick(aiChain("task", t));
+    const list = r.models || [];
+    if (r.engine === "orchestra") {
+      return {model: (t && t.model) || r.default_model || "", effort: (t && t.effort) || r.default_effort || "high"};
+    }
+    if (list.length) {
+      const byId = new Map(list.map(m => [m.id, m.efforts || []]));
+      let model = (ai.model && byId.has(ai.model)) ? ai.model
+        : (r.default_model && byId.has(r.default_model) ? r.default_model : list[0].id);
+      const efforts = byId.get(model) || [];
+      let effort = "";
+      if (efforts.length) {
+        if (ai.effort && efforts.includes(ai.effort)) effort = ai.effort;
+        else if (r.default_effort && efforts.includes(r.default_effort)) effort = r.default_effort;
+        else effort = efforts[0];
+      }
+      return {model, effort};
+    }
+    if (r.default_model) {
+      return {model: ai.model || r.default_model, effort: ai.effort || r.default_effort || ""};
+    }
+    return {model: ai.model || "", effort: ai.effort || ""};
+  }
+  function runDatalistOptions(exId, modelVal) {
+    const list = runnerModelsFor(exId);
+    const models = list.length ? list.map(m => '<option value="' + esc(m.id) + '">' + (m.label ? esc(m.label) : "") + '</option>').join("")
+      : ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "gpt-6.3-astra", "gemini-4-neon"].map(v => '<option value="' + v + '"></option>').join("");
+    const found = list.find(m => m.id === modelVal);
+    const effortsArr = list.length ? (found ? (found.efforts || []) : []) : ["low", "medium", "high", "xhigh", "max"];
+    const efforts = effortsArr.map(v => '<option value="' + esc(v) + '"></option>').join("");
+    return {models, efforts};
+  }
   const runMins = r => { const a = r.started_at ? new Date(r.started_at) : null, b = r.finished_at ? new Date(r.finished_at) : new Date(); return a ? Math.max(0, Math.round((b - a) / 60000)) : null; };
   const hasLiveRuns = () => !!S && S.tasks.some(t => t.run && RUN_ACTIVE.includes(t.run.status));
 
@@ -270,37 +313,52 @@
   }
   function weekLine(exId) {
     const r = (S.runners || {})[exId], s = S.ai || {};
-    const seen = r ? (r.online ? "исполнитель в сети" : "исполнитель не в сети с " + stamp(r.seen)) : "исполнитель ещё не запускался";
+    const notReady = r && r.online && r.ready === false;
+    const seen = r ? (notReady ? "исполнитель не готов" + (r.unready_reason ? " (" + r.unready_reason + ")" : "")
+      : r.online ? "исполнитель в сети" : "исполнитель не в сети с " + stamp(r.seen)) : "исполнитель ещё не запускался";
+    const offlineWarn = (!r || !r.online || notReady) ? " — заявка встанет в очередь и запустится, когда исполнитель будет готов." : "";
     if (r && r.engine === "orchestra") return seen + " · ведущий " + r.default_model + " · усилие " + r.default_effort +
-      (sharedBudgetReady(exId) ? ". Общий бюджет пересчитывается в долю недели по окнам аккаунтов." : ". Общий бюджет подготовлен; текущий координатор ещё не применяет новую политику.");
+      (sharedBudgetReady(exId) ? ". Общий бюджет пересчитывается в долю недели по окнам аккаунтов." : ". Общий бюджет подготовлен; текущий координатор ещё не применяет новую политику.") + offlineWarn;
+    if (r && (String(r.engine || "").startsWith("gateway:") || r.engine === "codex")) {
+      return seen + (r.default_model ? " · по умолчанию " + r.default_model + (r.default_effort ? " (" + r.default_effort + ")" : "") : "") + offlineWarn;
+    }
     const week = r && r.week != null ? "неделя израсходована на " + fmtPct(r.week) + (r.week_resets ? " (сброс " + tsStamp(r.week_resets) + ")" : "") + (r.usage_at ? ", данные " + tsStamp(r.usage_at) : "") : "расход недели станет известен с первой сессией";
-    return seen + " · " + week + " · потолок " + fmtPct(s.ceiling);
+    return seen + " · " + week + " · потолок " + fmtPct(s.ceiling) + offlineWarn;
   }
 
   function runFormHTML(t) {
-    const models = myModels(), ai = aiPick(aiChain("task", t)), s = S.ai || {};
-    const executor = models.find(m => m.id === t.holder) || models[0];
-    const selected = (S.runners || {})[executor && executor.id] || {}, orchestral = selected.engine === "orchestra";
-    const model = orchestral ? (t.model || selected.default_model || "") : ai.model;
-    const effort = orchestral ? (t.effort || selected.default_effort || "high") : ai.effort;
+    const rank = id => isRunnerReady(id) ? 2 : (((S.runners || {})[id] && S.runners[id].online) ? 1 : 0);
+    const models = myModels().slice().sort((a, b) => rank(b.id) - rank(a.id) || a.name.localeCompare(b.name, "ru"));
+    const s = S.ai || {};
+    const executor = models.find(m => m.id === t.holder) || models.find(m => isRunnerReady(m.id)) || models[0];
+    const exId = executor ? executor.id : "";
+    const selected = (S.runners || {})[exId] || {}, orchestral = selected.engine === "orchestra", timeOnly = isTimeOnlyRunner(exId);
+    const {model, effort} = runnerDefaults(exId, t);
+    const lists = runDatalistOptions(exId, model);
     const original = (card.runs || []).find(r => !r.resume_of && r.message);
     const message = t.prompt || (original && original.message) || "";
-    const opts = models.map(m => { const r = (S.runners || {})[m.id]; return '<option value="' + esc(m.id) + '"' + (executor && executor.id === m.id ? ' selected' : '') + '>' + esc(m.name) + (r && r.online ? " — в сети" : " — не в сети") + '</option>'; }).join("");
+    const opts = models.map(m => {
+      const r = (S.runners || {})[m.id];
+      const tag = r && r.online ? (r.ready === false ? " — не готов" : " — в сети") : " — не в сети";
+      return '<option value="' + esc(m.id) + '"' + (executor && executor.id === m.id ? ' selected' : '') + '>' + esc(m.name) + tag + '</option>';
+    }).join("");
     return '<form class="form" data-form="run" novalidate><h2>Передать в работу ИИ</h2>' +
       '<label class="f"><span>Кто выполнит</span><select class="sel" name="executor">' + opts + '</select></label>' +
       '<p class="hint" id="run-week">' + esc(executor ? weekLine(executor.id) : "") + '</p>' +
-      '<div class="row2"><label class="f"><span>Модель</span><input class="inp mono" name="model" list="ai-models" maxlength="60" value="' + esc(model) + '" placeholder="по умолчанию" autocomplete="off" spellcheck="false"></label>' +
-      '<label class="f"><span>Усилие</span><input class="inp mono" name="effort" list="ai-efforts" maxlength="60" value="' + esc(effort) + '" placeholder="по умолчанию" autocomplete="off" spellcheck="false"></label></div>' + AI_LISTS +
+      '<div class="row2"><label class="f"><span>Модель</span><input class="inp mono" name="model" list="run-ai-models" maxlength="60" value="' + esc(model) + '" placeholder="по умолчанию" autocomplete="off" spellcheck="false"></label>' +
+      '<label class="f"><span>Усилие</span><input class="inp mono" name="effort" list="run-ai-efforts" maxlength="60" value="' + esc(effort) + '" placeholder="по умолчанию" autocomplete="off" spellcheck="false"></label></div>' +
+      '<datalist id="run-ai-models">' + lists.models + '</datalist><datalist id="run-ai-efforts">' + lists.efforts + '</datalist>' +
       '<label class="f"><span>Что сделать</span><textarea class="ta" name="message" maxlength="4000" rows="4" placeholder="поручение: с него начнётся сессия">' + esc(message) + '</textarea></label>' +
       '<details class="f"><summary>Описание карточки — ИИ прочтёт и его</summary><textarea class="ta" name="notes" maxlength="20000" rows="6">' + esc(t.notes || "") + '</textarea></details>' +
-      '<div class="row2"><label class="f"><span>Бюджет, % недели</span><input class="inp" name="budget" inputmode="decimal" value="' + esc(String(s.budget != null ? s.budget : 3).replace(".", ",")) + '" autocomplete="off"></label>' +
+      '<div class="row2"><label class="f"><span>Бюджет, % недели</span><input class="inp" name="budget" inputmode="decimal" value="' + esc(String(s.budget != null ? s.budget : 3).replace(".", ",")) + '"' + (timeOnly ? " disabled" : "") + ' autocomplete="off"></label>' +
       '<label class="f"><span>Время, минут</span><input class="inp" name="minutes" inputmode="numeric" value="' + esc(String(s.minutes != null ? s.minutes : 60)) + '" autocomplete="off"></label></div>' +
-      '<p class="hint" id="run-limit-hint">' + runLimitHint(orchestral, executor && executor.id) + '</p>' +
+      '<p class="hint" id="run-limit-hint">' + runLimitHint(orchestral, exId) + '</p>' +
       '<div class="formbar"><button class="btn primary" type="submit">Передать в работу</button><button class="btn" type="button" data-askonly>Только оставить сообщение</button><button class="btn" type="button" data-cancel>Отмена</button></div></form>';
   }
 
   function runLimitHint(orchestral, exId) {
     if (orchestral && !sharedBudgetReady(exId)) return "Выбранное время применяется. Политика общей доли недели подготовлена, но ожидает обновления занятого координатора; автоматическая остановка по процентам ещё не включена.";
+    if (isTimeOnlyRunner(exId)) return "Для этого исполнителя действует ограничение по времени (минуты); автоматическая остановка по % недели работает только для Claude и Оркестра. Разговор сохраняется — продолжить можно ответом или в чате.";
     return orchestral ? "Общий бюджет команды: одна доля недели. Расход аккаунтов суммируется после пересчёта: для окна30дней 5% недели =1,17 п.п. месячного лимита. Короткие окна действуют отдельно. Неизвестная квота запрещает запуск участника. Проверка раз в минуту учитывает прирост всего аккаунта, включая другие чаты. Выбранное время применяется отдельно." :
       "Вышло время или бюджет — сессия останавливается, разговор сохраняется: продолжить можно ответом. Процент недели общий для аккаунта — в него попадает и ваша работа в это время.";
   }
@@ -317,7 +375,9 @@
     const orchestra = r.orchestra || ((S.runners || {})[r.executor] || {}).engine === "orchestra";
     if (orchestra) h += '<div class="orchestra-view" data-orchestra-run="' + r.id + '" data-can-control="' + (canRun ? "1" : "0") + '"><h3>Оркестр</h3><p class="muted">Загружаю участников…</p></div>';
     if (r.status === "asked" && r.question) h += '<p class="notes runq">' + linkify(r.question) + '</p>';
-    else if (r.status === "blocked" && r.bg && !orchestra) h += '<p class="hint">Ждёт разрешения на том компьютере: <span class="mono">claude attach ' + esc(r.bg) + '</span></p>';
+    else if (r.status === "blocked" && r.bg && !orchestra) h += '<p class="hint">' +
+      (String(r.bg).startsWith("gateway:") ? 'Ждёт разрешения в чате — нажмите «Открыть в чате», чтобы подтвердить или отклонить.'
+        : 'Ждёт разрешения на том компьютере: <span class="mono">claude attach ' + esc(r.bg) + '</span>') + '</p>';
     if (r.result && r.status !== "asked") h += '<details' + (r.status === "done" ? " open" : "") + '><summary>Последний ответ сессии</summary><p class="notes">' + linkify(r.result) + '</p></details>';
     if (canRun && RUN_ACTIVE.includes(r.status)) h += '<div class="actions"><button class="btn small" type="button" data-runstop="' + r.id + '"' + (r.stop_requested ? " disabled" : "") + '>' + (r.stop_requested ? "Останавливается…" : r.status === "queued" ? "Отменить" : "Остановить") + '</button></div>';
     else if (canRun && changedExecutor) h += '<p class="hint">Теперь задачу держит ' + esc(nextExecutor.name) + '. Нажмите «Выполнить: ' + esc(nextExecutor.name) + '», чтобы передать поручение новому исполнителю.</p>';
@@ -1399,6 +1459,14 @@
       // с доски бросили в «Ждёт», а чего ждём — не записано: сразу форма с этим полем
       if (waitEdit === key && canEdit(r.task.project)) mode = "edit";
       waitEdit = null;
+      const wantRun = runOpen === key;
+      runOpen = null;
+      if (wantRun && canEdit(r.task.project) && !(r.runs && r.runs[0] && RUN_ACTIVE.includes(r.runs[0].status))) {
+        etag = null;
+        await refresh(true).catch(() => {});
+        if (seq !== cardSeq) return;
+        mode = "run";
+      }
       renderCard();
       if (!todayUsage && S.me && S.me.kind === "person" && myModels().length) {
         api("GET", "/api/usage").then(u => {
@@ -1407,8 +1475,10 @@
         }, () => {});
       }
       const w = mode === "edit" && $("drawer").querySelector('input[name="wait"]');
+      const m = mode === "run" && $("drawer").querySelector('textarea[name="message"]');
       if (w) { w.focus(); toast("Запишите, чего ждём, и дату проверки"); }
-      const x = !w && $("drawer").querySelector("[data-close]");
+      else if (m) { m.focus(); }
+      const x = !w && !m && $("drawer").querySelector("[data-close]");
       if (x) x.focus();
     } catch (e) {
       if (seq !== cardSeq) return;
@@ -1577,14 +1647,17 @@
     const t = card.task, v = n => form.elements[n] ? form.elements[n].value.trim() : "";
     const message = v("message"), ai = aiPick(aiChain("task", t)), body = {version: t.version};
     if (!message) { toast("Напишите, что сделать", true); form.elements.message.focus(); return; }
-    if (v("model") !== (ai.model || "")) body.model = v("model");
-    if (v("effort") !== (ai.effort || "")) body.effort = v("effort");
     if (v("notes") !== (t.notes || "").trim()) body.notes = v("notes");
     if (askOnly) {
+      if (v("model") !== (ai.model || "")) body.model = v("model");
+      if (v("effort") !== (ai.effort || "")) body.effort = v("effort");
       await busy(form, patchTask(Object.assign(body, {prompt: message}), "Сообщение оставлено: его прочтёт следующая сессия ИИ"));
       return;
     }
-    Object.assign(body, {executor: v("executor"), message, budget: v("budget"), minutes: v("minutes")});
+    const exId = v("executor"), mVal = v("model"), eVal = v("effort"), rDef = runnerDefaults(exId, t);
+    if (mVal !== (ai.model || "") || (mVal && mVal !== rDef.model)) body.model = mVal;
+    if (eVal !== (ai.effort || "") || (eVal && eVal !== rDef.effort)) body.effort = eVal;
+    Object.assign(body, {executor: exId, message, budget: v("budget"), minutes: v("minutes")});
     await busy(form, api("POST", "/api/task/" + encodeURIComponent(t.key) + "/run", body).then(r => {
       mode = "view"; card.task = r.task;
       applyTask(Object.assign({}, r.task, {run: {id: r.run.id, status: r.run.status}}));
@@ -1777,8 +1850,18 @@
     } else if (d.qrun !== undefined) {
       ev.stopPropagation();
       const key = d.qrun;
-      location.hash = hashFor(route, key);
-      setTimeout(() => { if (card && card.task.key === key && canEdit(card.task.project)) { mode = "run"; renderCard(); } }, 220);
+      if (card && card.task.key === key && !$("drawer").hidden && canEdit(card.task.project)) {
+        etag = null;
+        refresh(true).then(() => {
+          if (!card || card.task.key !== key) return;
+          mode = "run"; renderCard();
+          const m = $("drawer").querySelector('textarea[name="message"]');
+          if (m) m.focus();
+        });
+      } else {
+        runOpen = key;
+        location.hash = hashFor(route, key);
+      }
     } else if (d.nav !== undefined) {
       const [view, id] = d.nav.split(":");
       showAllClosed = false;
@@ -2084,15 +2167,30 @@
   setInterval(() => { if (document.visibilityState === "visible" && S && !gate && hasLiveRuns()) refresh(); }, 10000);
   document.addEventListener("change", ev => {
     if (ev.target.matches && ev.target.matches('form[data-form="run"] select[name="executor"]')) {
-      const w = $("run-week");
-      if (w) w.textContent = weekLine(ev.target.value);
-      const selected = (S.runners || {})[ev.target.value], f = ev.target.form;
+      const exId = ev.target.value, w = $("run-week");
+      if (w) w.textContent = weekLine(exId);
+      const selected = (S.runners || {})[exId], f = ev.target.form;
       const orchestral = selected && selected.engine === "orchestra";
       const hint = $("run-limit-hint");
-      if (hint) hint.textContent = runLimitHint(orchestral, ev.target.value);
-      if (orchestral) {
-        f.elements.model.value = selected.default_model || "";
-        f.elements.effort.value = selected.default_effort || "high";
+      if (hint) hint.textContent = runLimitHint(orchestral, exId);
+      if (f.elements.budget) f.elements.budget.disabled = isTimeOnlyRunner(exId);
+      const defs = runnerDefaults(exId, card && card.task);
+      f.elements.model.value = defs.model;
+      f.elements.effort.value = defs.effort;
+      const lists = runDatalistOptions(exId, defs.model);
+      const dlM = $("run-ai-models"), dlE = $("run-ai-efforts");
+      if (dlM) dlM.innerHTML = lists.models;
+      if (dlE) dlE.innerHTML = lists.efforts;
+    } else if (ev.target.matches && ev.target.matches('form[data-form="run"] input[name="model"]')) {
+      const f = ev.target.form, exId = f && f.elements.executor ? f.elements.executor.value : "";
+      const lists = runDatalistOptions(exId, ev.target.value.trim());
+      const dlE = $("run-ai-efforts");
+      if (dlE) dlE.innerHTML = lists.efforts;
+      const found = runnerModelsFor(exId).find(m => m.id === ev.target.value.trim());
+      if (found && f && f.elements.effort) {
+        const effs = found.efforts || [];
+        if (!effs.length) f.elements.effort.value = "";
+        else if (f.elements.effort.value && !effs.includes(f.elements.effort.value)) f.elements.effort.value = effs[0];
       }
     }
   });

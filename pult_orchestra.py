@@ -258,6 +258,7 @@ class OrchestraRunner(runner.Runner):
         self.usage_run = None
         self.page_usage = None
         self.page_usage_request = None
+        self._usage_skip_until = 0.0
         page_cfg = cfg.get('global_usage')
         if page_cfg is True or isinstance(page_cfg, dict) and page_cfg.get('enabled', True):
             options = page_cfg if isinstance(page_cfg, dict) else {}
@@ -512,7 +513,7 @@ class OrchestraRunner(runner.Runner):
         if self.cfg.get('handoff_enabled') is True:
             body['handoff_protocol'] = handoff.PROTOCOL
             body["leader_owner_protocol"] = 1
-        if self.page_usage:
+        if self.page_usage and time.monotonic() >= self._usage_skip_until:
             body['usage_enabled'] = True
             observation = self.page_usage.tick(self.page_usage_request)
             if observation:
@@ -526,8 +527,26 @@ class OrchestraRunner(runner.Runner):
                 self._registry_projection = participants.public_projection(self.participant_report(registry))
                 self._registry_projection_at = time.time()
             body['participants'] = self._registry_projection
-        out = self.api("POST", "/api/runner/poll", body, timeout=self.cfg["poll"] + 30)
-        if self.page_usage:
+        try:
+            out = self.api("POST", "/api/runner/poll", body, timeout=self.cfg["poll"] + 30)
+        except self.cli.PultError as exc:
+            if exc.status == 400 and 'global_usage' in body and 'usage:' in str(exc).lower():
+                runner.log(f"global_usage отклонён сервером ({exc}); повторяю опрос без usage (пауза 10 мин)")
+                self._usage_skip_until = time.monotonic() + 600
+                self.page_usage_request = None
+                rejected = body.pop('global_usage', None)
+                body.pop('usage_enabled', None)
+                st = getattr(self.page_usage, 'state', None)
+                if isinstance(st, dict) and isinstance(rejected, dict) and isinstance(rejected.get('sequence'), int):
+                    st['acked'] = max(int(st.get('acked') or 0), rejected['sequence'])
+                    st['terminal'] = False
+                    if hasattr(self.page_usage, 'persist'):
+                        self.page_usage.persist(st)
+                body['wait'] = 0 if self.active or hello else self.cfg['poll']
+                out = self.api("POST", "/api/runner/poll", body, timeout=self.cfg["poll"] + 30)
+            else:
+                raise
+        if self.page_usage and body.get('usage_enabled') is True:
             self.page_usage.context(out.get('usage_context'), out.get('usage_ack'), out.get('usage_restore'))
             self.page_usage_request = out.get('usage_request')
         for old in out.get("mine", []):
