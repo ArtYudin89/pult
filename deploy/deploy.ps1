@@ -40,7 +40,7 @@ try {
     if (-not $?) { exit 1 }
     $cmd = "rm -rf $stage && mkdir -p $stage && tar -xzf /tmp/pult_deploy.tar.gz -C $stage && " +
            "if [ -f $stage/.local/keys_public.json ]; then mv $stage/.local/keys_public.json $stage/keys_public.json; fi && " +
-           "if [ -f $stage/.local/pult.conf ] && { [ `"$pushFlag`" = `"1`" ] || [ ! -f /etc/pult/pult.conf ]; }; then install -d -m 0755 /etc/pult && install -m 0644 $stage/.local/pult.conf /etc/pult/pult.conf; fi && " +
+           "if [ -f $stage/.local/pult.conf ] && { [ `"$pushFlag`" = `"1`" ] || [ ! -f /etc/pult/pult.conf ]; }; then install -d -m 0755 /etc/pult && sed '1s/^\xef\xbb\xbf//;s/\r$//' $stage/.local/pult.conf > /etc/pult/pult.conf && chmod 0644 /etc/pult/pult.conf; fi && " +
            "sh $stage/deploy/install.sh; rc=`$?; rm -rf $stage /tmp/pult_deploy.tar.gz; exit `$rc"
     ssh @sshArgs $targetHost $cmd
     if (-not $?) { exit 1 }
