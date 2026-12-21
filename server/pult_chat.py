@@ -37,6 +37,7 @@ ASSETS = {"index.html": "text/html; charset=utf-8", "app.css": "text/css; charse
 BODY_LIMIT = 2 << 20
 RESPONSE_LIMIT = 64 << 20
 SNAPSHOT_LIMIT = 16 << 20
+NOTICE_TITLE_LIMIT = 180
 HOST_ID = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 SESSION_ID = r"s_[a-f0-9]{32}"
 SESSION = re.compile(rf"/api/sessions/({SESSION_ID})(/.*)?\Z")
@@ -253,11 +254,13 @@ def configure_scope(host, path, ident, method, query, body):
 
 
 def native_key(row):
-    provider = row.get("provider")
+    provider = native_provider(row.get("provider"))
     native = row.get("native_session_id")
-    if provider in ("factory", "glm-zai", "workmate"):
-        provider = "droid"
     return f"{provider}:{native}" if provider and native else ""
+
+
+def native_provider(provider):
+    return "droid" if provider in ("factory", "glm-zai", "workmate") else provider
 
 
 def hide_external_parent(row, visible, native_keys):
@@ -484,33 +487,66 @@ class Chat:
                                  name="chat-notices:" + host.host_id).start()
 
 
+def personal_session(session, sessions, native_sessions):
+    visited = set()
+    while session and session["id"] not in visited:
+        kind = session.get("link_kind")
+        if kind == "peer" or session.get("is_peer"):
+            return False
+        parent_id = session.get("parent_gateway_id") or session.get("parent_session_id")
+        parent_native = session.get("parent_native_key") or ""
+        if kind not in ("handoff", "transfer"):
+            return not (parent_id or parent_native)
+        visited.add(session["id"])
+        provider, _, native = parent_native.partition(":")
+        session = sessions.get(parent_id) or native_sessions.get(f"{native_provider(provider)}:{native}")
+    return False
+
+
 def attention_items(host, snapshot):
-    eligible = {}
-    for session in snapshot.get("sessions", []):
-        ident = session.get("id", "")
-        if not re.fullmatch(SESSION_ID, ident) or not host.allows_session(session):
+    sessions = {row["id"]: row for row in snapshot.get("sessions", [])
+                if re.fullmatch(SESSION_ID, row.get("id", ""))}
+    native_sessions = {}
+    for row in sessions.values():
+        key = native_key(row)
+        if key:
+            native_sessions.setdefault(key, row)
+    eligible = set()
+    for ident, session in sessions.items():
+        if not host.allows_session(session):
             continue
         last = session.get("last_event_id", 0)
         if (session.get("archived") or session.get("deleted_at") or session.get("attention_dismissed_at")
                 and last <= session.get("attention_dismissed_event_id", 0)):
             continue
-        eligible[ident] = session
-        reply = session.get("last_reply_event_id", 0)
+        if not personal_session(session, sessions, native_sessions):
+            continue
+        eligible.add(ident)
+        reply = session.get("last_reply_event_id") or session.get("unread_reply_event_id", 0)
         if reply > session.get("read_reply_event_id", 0):
-            yield ident, f"reply:{reply}", "Готовый ответ"
-        if session.get("status") == "error" and last:
-            yield ident, f"error:{last}", "Ошибка в ходе"
+            yield ident, f"reply:{reply}", "Готовый ответ", session.get("title")
     for request in snapshot.get("pending_permissions", []):
         ident, request_id = request.get("session_id"), request.get("request_id")
         if ident in eligible and isinstance(request_id, str) and 0 < len(request_id) <= 160:
-            yield ident, "permission:" + request_id, "Запрос разрешения"
+            yield ident, "permission:" + request_id, "Запрос разрешения", sessions[ident].get("title")
+
+
+def notice_text(host, reason, title, url):
+    def one_line(value):
+        return " ".join(value.replace(host.token, "[redacted]").split())
+
+    header = f"{reason} · {one_line(host.label)}"
+    title = one_line(title) if isinstance(title, str) else ""
+    if len(title) > NOTICE_TITLE_LIMIT:
+        title = title[:NOTICE_TITLE_LIMIT - 1].rstrip() + "…"
+    return f"{header}\n{title}\n{url}" if title else f"{header}\n{url}"
 
 
 def send_attention(db, bot, host, snapshot, now):
     if not bot.base_url:
         return
     recipients = db.q("SELECT id FROM actors WHERE kind='person' AND role='owner' AND active=1")
-    for ident, event_id, reason in attention_items(host, snapshot):
+    for ident, event_id, reason, title in attention_items(host, snapshot):
         for row in recipients:
             recipient = row["id"]
             key = (recipient, host.host_id, ident, event_id)
@@ -520,11 +556,10 @@ def send_attention(db, bot, host, snapshot, now):
                     if not tg or connection.execute("SELECT 1 FROM chat_notice_sent WHERE recipient=? AND host_id=? "
                                                     "AND session_id=? AND event_id=?", key).fetchone():
                         continue
-                label = " ".join(host.label.replace(host.token, "[redacted]").split())
                 url = bot.base_url.split("#", 1)[0] + "#chat?" + urlencode({"host": host.host_id, "session": ident})
                 try:
                     bot.call("sendMessage", {"chat_id": tg["chat"], "disable_web_page_preview": "true",
-                                             "text": f"{reason} · {label}\n{url}",
+                                             "text": notice_text(host, reason, title, url),
                                              "reply_markup": json.dumps({"inline_keyboard": [
                                                  [{"text": "Открыть в чате", "url": url}]]}, ensure_ascii=False)})
                 except RuntimeError:

@@ -235,14 +235,32 @@ class ChatC2(unittest.TestCase):
                 self.assertEqual(json.load(response), {"error": "Шлюз хоста недоступен."})
 
     def test_telegram_deduplicates_only_current_attention_items(self):
+        peer = "s_" + "0" * 32
+        peer_handoff = "s_" + "1" * 32
+        personal_handoff = "s_" + "2" * 32
+        peer_transfer = "s_" + "3" * 32
         snapshot = {"sessions": [
-            {"id": SID, "status": "idle", "last_reply_event_id": 5, "read_reply_event_id": 3},
+            {"id": SID, "status": "idle", "last_reply_event_id": 5, "read_reply_event_id": 3,
+             "provider": "codex", "native_session_id": "personal"},
             {"id": OTHER, "status": "awaiting_permission", "last_event_id": 6},
             {"id": WORKING, "status": "working", "last_event_id": 8},
             {"id": ERROR, "status": "error", "last_event_id": 9},
             {"id": READ, "status": "idle", "last_reply_event_id": 10, "read_reply_event_id": 10},
-            {"id": "s_" + "f" * 32, "status": "starting", "last_event_id": 11},
-        ], "pending_permissions": [{"session_id": OTHER, "request_id": "request-1"}]}
+            {"id": peer, "link_kind": "peer", "parent_session_id": SID, "archived": True,
+             "provider": "factory", "native_session_id": "delegated"},
+            {"id": peer_handoff, "link_kind": "handoff", "parent_session_id": peer,
+             "last_reply_event_id": 12},
+            {"id": personal_handoff, "link_kind": "handoff", "parent_native_key": "codex:personal",
+             "unread_reply_event_id": 13},
+            {"id": peer_transfer, "link_kind": "transfer", "parent_native_key": "factory:delegated",
+             "last_reply_event_id": 14},
+            {"id": "s_" + "f" * 32, "link_kind": "peer", "parent_session_id": SID,
+             "last_reply_event_id": 15, "reply_for_user": True, "user_reply_event_id": 15},
+        ], "pending_permissions": [
+            {"session_id": OTHER, "request_id": "request-1"},
+            {"session_id": peer_handoff, "request_id": "request-2"},
+            {"session_id": "s_" + "f" * 32, "request_id": "request-3"},
+        ]}
         bot = Mock(base_url=self.origin)
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as threads:
             deliveries = [threads.submit(pult_chat.send_attention, self.db, bot, self.chat.hosts["pc"], snapshot,
@@ -253,17 +271,52 @@ class ChatC2(unittest.TestCase):
         actual = {(row["recipient"], row["session_id"], row["event_id"]) for row in
                   self.db.q("SELECT * FROM chat_notice_sent")}
         self.assertEqual(actual, {("owner", SID, "reply:5"), ("owner", OTHER, "permission:request-1"),
-                                  ("owner", ERROR, "error:9")})
+                                  ("owner", personal_handoff, "reply:13")})
         for delivery in bot.call.call_args_list:
             method, params = delivery.args
             self.assertEqual(method, "sendMessage")
             self.assertEqual(params["chat_id"], "owner")
             url = json.loads(params["reply_markup"])["inline_keyboard"][0][0]["url"]
             self.assertTrue(params["text"].endswith(url))
-            self.assertIn(url, {self.origin + "#chat?host=pc&session=" + sid for sid in (SID, OTHER, ERROR)})
+            self.assertIn(url, {self.origin + "#chat?host=pc&session=" + sid
+                                for sid in (SID, OTHER, personal_handoff)})
+
+    def test_notice_uses_chat_title_for_reply_and_permission(self):
+        snapshot = {"sessions": [
+            {"id": SID, "title": f"  Отчёт\r\n  за\tнеделю {TOKEN} ", "last_reply_event_id": 5},
+            {"id": OTHER, "title": "Настройка Пульта"},
+        ], "pending_permissions": [
+            {"session_id": OTHER, "request_id": "request-1", "title": "Запустить команду"},
+        ]}
+        bot = Mock(base_url=self.origin)
+        pult_chat.send_attention(self.db, bot, self.chat.hosts["pc"], snapshot, pult_server.now_iso)
+        actual = []
+        for delivery in bot.call.call_args_list:
+            params = delivery.args[1]
+            url = json.loads(params["reply_markup"])["inline_keyboard"][0][0]["url"]
+            actual.append((url, params["text"]))
+        reply = self.origin + "#chat?host=pc&session=" + SID
+        permission = self.origin + "#chat?host=pc&session=" + OTHER
+        self.assertCountEqual(actual, [
+            (reply, f"Готовый ответ · Мой ПК\nОтчёт за неделю [redacted]\n{reply}"),
+            (permission, f"Запрос разрешения · Мой ПК\nНастройка Пульта\n{permission}"),
+        ])
+
+    def test_notice_omits_blank_titles_and_shortens_long_titles(self):
+        url = self.origin + "#chat?host=pc&session=" + SID
+        cases = [({}, ""), ({"title": " \n\t "}, ""), ({"title": ""}, ""),
+                 ({"title": "а" * 180}, "а" * 180 + "\n"),
+                 ({"title": "б" * 500}, "б" * 179 + "…\n")]
+        for event_id, (fields, title_line) in enumerate(cases, 1):
+            with self.subTest(event_id=event_id):
+                bot = Mock(base_url=self.origin)
+                snapshot = {"sessions": [{"id": SID, "last_reply_event_id": event_id, **fields}]}
+                pult_chat.send_attention(self.db, bot, self.chat.hosts["pc"], snapshot, pult_server.now_iso)
+                bot.call.assert_called_once()
+                self.assertEqual(bot.call.call_args.args[1]["text"], f"Готовый ответ · Мой ПК\n{title_line}{url}")
 
     def test_notice_retries_after_telegram_rejects_delivery(self):
-        snapshot = {"sessions": [{"id": SID, "status": "error", "last_event_id": 7}]}
+        snapshot = {"sessions": [{"id": SID, "last_reply_event_id": 7}]}
         bot = Mock(base_url=self.origin)
         bot.call.side_effect = [RuntimeError("HTTP 429"), {"message_id": 13}]
         host = self.chat.hosts["pc"]
@@ -360,8 +413,11 @@ class ChatC2(unittest.TestCase):
 
     def test_deploy_installs_chat_module_next_to_server(self):
         deploy = Path(__file__).resolve().parents[1] / "deploy"
-        self.assertRegex((deploy / "deploy.ps1").read_text(encoding="utf-8"),
-                         r'(?m)^scp .*"\$root\\server\\pult_chat\.py" "\$\{target\}:\$stage/server/"')
+        script = (deploy / "deploy.ps1").read_text(encoding="utf-8")
+        self.assertRegex(script, r'(?s)\$files\s*=\s*@\([^)]*"server/pult_chat\.py"')
+        self.assertIn("tar -czf $archive @files", script)
+        self.assertRegex(script, r'(?m)^\s*scp .*\$archive ".*:/tmp/pult_deploy\.tar\.gz"')
+        self.assertIn("tar -xzf /tmp/pult_deploy.tar.gz -C $stage", script)
         self.assertIn('install -m 0644 "$SRC/server/pult_chat.py" "$APP/pult_chat.py"',
                       (deploy / "install.sh").read_text(encoding="utf-8"))
 
