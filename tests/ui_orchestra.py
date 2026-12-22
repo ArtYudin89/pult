@@ -15,6 +15,34 @@ class OrchestraView(Base):
         super().setUpClass()
         cls.seed_tasks([])
 
+    def test_chat_send_stays_above_navigation_without_scrolling(self):
+        def enable_chat(route):
+            response = route.fetch()
+            route.fulfill(response=response, json={**response.json(), "chat_enabled": True})
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(channel="chrome", headless=True)
+            try:
+                page = browser.new_page()
+                page.goto(self.url + "/login#k=" + self.tok["artem"])
+                page.wait_for_url(self.url + "/#all")
+                page.route("**/api/state", enable_chat)
+                # The chat UI is installed separately. Model its bottom-pinned send button.
+                page.route("**/chat-ui/**", lambda route: route.fulfill(
+                    content_type="text/html", body='<button style="position:fixed;bottom:8px;right:8px">Send</button>'))
+                for width, height in [(390, 844), (1366, 768)]:
+                    page.set_viewport_size({"width": width, "height": height})
+                    for theme in ("clear", "claude", "signal"):
+                        with self.subTest(width=width, theme=theme):
+                            page.goto(self.url + "/?design=" + theme + "#chat?host=pc&session=s_test")
+                            button = page.frame_locator(".chat-frame").get_by_role("button", name="Send")
+                            rect = button.bounding_box(timeout=5000)
+                            nav = page.locator(".mobile-nav").bounding_box()
+                            self.assertLessEqual(rect["y"] + rect["height"], nav["y"] if nav else height)
+                            self.assertEqual(page.evaluate("window.scrollY"), 0)
+            finally:
+                browser.close()
+
     def test_default_executor_and_changed_holder_start_new_run(self):
         """Repeat the reported failure without manually choosing an executor."""
         from test_pult import cli

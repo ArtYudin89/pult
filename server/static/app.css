@@ -101,9 +101,15 @@ mark{background:var(--hl);color:inherit;border-radius:3px;padding:0 1px}
 .vi{width:15px;height:15px;flex:none;color:var(--muted)}
 .side-item[aria-current="true"] .vi{color:var(--accent)}
 .main{display:grid;align-content:start;gap:18px;padding:20px 28px 56px;padding-right:max(28px,env(safe-area-inset-right,0px));padding-bottom:calc(56px + env(safe-area-inset-bottom,0px));min-width:0;max-width:1180px;width:100%}
-.main.chat-main{max-width:none;gap:6px;padding:8px max(8px,env(safe-area-inset-right,0px)) 8px 8px}
+/* Fit the chat between the wrapping app bar and the mobile navigation in every theme. */
+body:has(.chat-main){display:grid;grid-template-rows:minmax(0,1fr) auto;height:100vh;height:100dvh}
+body:has(.chat-main) .app{min-height:0}
+body:has(#main.chat-main) .mobile-nav{position:static}
+.split:has(.chat-main){min-height:0;grid-template-rows:minmax(0,1fr)}
+.split:has(.chat-main) .side{height:100%}
+#main.chat-main{grid-template-rows:auto minmax(0,1fr);min-height:0;max-width:none;gap:6px;padding:8px max(8px,env(safe-area-inset-right,0px)) 8px 8px}
 .chat-source{margin:0;font-size:12px;text-align:right;color:var(--muted)}
-.chat-frame{display:block;width:100%;height:calc(100vh - var(--appbar-h) - 42px);height:calc(100dvh - var(--appbar-h) - 42px);min-height:320px;border:1px solid var(--line);border-radius:8px}
+.chat-frame{display:block;width:100%;height:100%;min-height:0;border:1px solid var(--line);border-radius:8px}
 
 /* мелкие детали */
 .lamp{display:inline-block;width:8px;height:8px;border-radius:50%;flex:none;background:var(--next-dot)}
